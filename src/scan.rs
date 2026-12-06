@@ -720,7 +720,8 @@ mod tests {
         let opener = "r#\"";
         let closer = "\"#";
 
-        let multi = format!("const S: &str = {opener}\n# files any TODO(comtai) markers\n{closer};\n");
+        let multi =
+            format!("const S: &str = {opener}\n# files any TODO(comtai) markers\n{closer};\n");
         assert!(
             scan_text(&multi, "src/hook.rs").is_empty(),
             "a raw string is code, not a comment"

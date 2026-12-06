@@ -1185,6 +1185,27 @@ fn cmd_scan(ctx: &mut Ctx, args: cli::ScanArgs) -> Result<()> {
         return Ok(());
     }
 
+    // Nothing to record means nothing to write. A scan that found no change used
+    // to rewrite the file anyway, which on a Windows checkout (`core.autocrlf`)
+    // turned into a dirty tracked file every time — and a dirty tracked file is
+    // what makes `git switch` refuse. The hook runs this after every commit.
+    // Skipping on `entries` alone is wrong: a moved task changes the file without
+    // journalling an entry, and swallowing that would drop the move.
+    if added.is_empty() && closed.is_empty() && moved.is_empty() {
+        ctx.store.release_lock();
+        if ctx.json {
+            ctx.out_json(&serde_json::json!({
+                "dry_run": false,
+                "added": [],
+                "closed": [],
+                "moved": [],
+            }));
+            return Ok(());
+        }
+        report_scan(&added, &closed, &moved, false);
+        return Ok(());
+    }
+
     ctx.commit(entries)?;
     for task in &added {
         hooks::fire(

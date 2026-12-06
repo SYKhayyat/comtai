@@ -226,6 +226,8 @@ pub struct Store {
     /// Directory holding `tasks.json`, the journal and the hooks.
     dir: PathBuf,
     data: Data,
+    /// Whether the file on disk uses CRLF, so a rewrite can preserve it.
+    crlf: bool,
     /// Warnings raised while loading (repaired cycles, dropped junk). Surfaced
     /// once, on stderr, rather than swallowed.
     pub warnings: Vec<String>,
@@ -267,10 +269,17 @@ impl Store {
         let path = dir.join("tasks.json");
         let mut warnings = Vec::new();
         let mut migrated = false;
+        // Whether this file currently ends its lines the Windows way. Kept so a
+        // rewrite can put them back: with `core.autocrlf=true` git hands us CRLF
+        // and compares the result after normalising, so a tool that always wrote
+        // LF left the working copy permanently dirty — and a dirty tracked file
+        // is what makes `git switch` refuse.
+        let mut crlf = false;
 
         let mut data = if path.exists() {
             let raw = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
+            crlf = raw.contains("\r\n");
             parse(&raw).with_context(|| {
                 format!(
                     "{} is not readable as a comtai task list.\n\
@@ -298,6 +307,7 @@ impl Store {
             scope,
             dir,
             data,
+            crlf,
             warnings,
             migrated: migrated || repaired,
             lock,
@@ -789,6 +799,17 @@ impl Store {
         // cheaper to make unique than to reason about.
         let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         let bytes = serde_json::to_vec_pretty(&self.data).context("serializing task list")?;
+        let bytes = if self.crlf { with_crlf(&bytes) } else { bytes };
+
+        // A save that would write the bytes already on disk is not a save. It
+        // costs a new mtime, which is enough for git to call a tracked file
+        // modified when the write lands in the same second as the commit — and a
+        // file git calls modified is a file `git switch` refuses to overwrite.
+        // Every `comtai` command that read-modify-writes in place needs this,
+        // not just the ones that changed something.
+        if std::fs::read(&path).is_ok_and(|existing| existing == bytes) {
+            return Ok(());
+        }
         std::fs::write(&tmp, &bytes).with_context(|| format!("writing {}", tmp.display()))?;
 
         if let Err(e) = replace(&tmp, &path) {
@@ -855,6 +876,20 @@ fn walk(
             stack.push(*kid);
         }
     }
+}
+
+/// Rewrites bare newlines as CRLF, leaving any already-CRLF pair alone.
+fn with_crlf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 32);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' && (i == 0 || bytes[i - 1] != b'\r') {
+            out.push(b'\r');
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
 }
 
 fn describe_branch(branch: Option<&str>) -> String {
@@ -1140,6 +1175,7 @@ mod tests {
             scope: Scope::Global,
             dir: PathBuf::from("."),
             data,
+            crlf: false,
             warnings: Vec::new(),
             migrated: false,
             // Pure in-memory fixtures never save, so they need no lock — and

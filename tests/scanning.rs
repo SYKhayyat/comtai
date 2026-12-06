@@ -129,6 +129,58 @@ fn switching_branches_does_not_churn_scanned_tasks() {
     cleanup(&dir);
 }
 
+/// The Windows failure, reproduced on Linux by asking git for Windows line
+/// endings.
+///
+/// With `core.autocrlf=true` git hands the working copy CRLF and normalises on
+/// comparison, so a tool that rewrites the file with LF leaves a tracked file
+/// that git calls modified — and a modified tracked file is what makes
+/// `git switch` refuse. The post-commit hook runs `scan` after every commit, so
+/// on Windows that was one dirty file per commit.
+#[test]
+fn a_windows_checkout_does_not_leave_the_list_dirty() {
+    let dir = repo("scan-crlf");
+    git_ok(&dir, &["config", "core.autocrlf", "true"]);
+
+    write(&dir, "shared.rs", "// TODO(comtai): shared work\n");
+    git_ok(&dir, &["add", "-A"]);
+    git_ok(&dir, &["commit", "-qm", "shared marker"]);
+    comtai_ok(&dir, &["scan"]);
+    git_ok(&dir, &["add", "-A"]);
+    git_ok(&dir, &["commit", "-qm", "scanned list"]);
+
+    git_ok(&dir, &["switch", "-qc", "feat/y"]);
+    write(&dir, "only-here.rs", "// TODO(comtai): branch work\n");
+    git_ok(&dir, &["add", "-A"]);
+    git_ok(&dir, &["commit", "-qm", "branch marker"]);
+    comtai_ok(&dir, &["scan"]);
+    git_ok(&dir, &["add", "-A"]);
+    git_ok(&dir, &["commit", "-qm", "branch list"]);
+
+    for round in 0..3 {
+        // A refused switch aborts the test with git's own message, which names
+        // the file — that is the whole failure.
+        git_ok(&dir, &["switch", "-q", "main"]);
+        comtai_ok(&dir, &["scan"]);
+        let status = git(&dir, &["status", "--porcelain"]);
+        assert!(
+            String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+            "round {round} on main left the tree dirty after a scan"
+        );
+
+        git_ok(&dir, &["switch", "-q", "feat/y"]);
+        comtai_ok(&dir, &["scan"]);
+        let status = git(&dir, &["status", "--porcelain"]);
+        assert!(
+            String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+            "round {round} on feat/y left the tree dirty after a scan"
+        );
+    }
+
+    assert_eq!(all_tasks(&dir).len(), 2, "and nothing was duplicated");
+    cleanup(&dir);
+}
+
 /// A marker in a file the scan is told not to look at is never harvested (#3).
 ///
 /// `.comtaiignore` and comtai's own storage are excluded file by file. That exclusion
