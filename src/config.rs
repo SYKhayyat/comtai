@@ -218,11 +218,22 @@ pub const TEMPLATE: &str = r##"# .comtai/config.toml — optional. Delete this f
 /// Expands a leading `~` so `roots = ["~/projects"]` means what it looks like.
 pub fn expand_home(p: &str) -> std::path::PathBuf {
     if let Some(rest) = p.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
+        && let Some(home) = home_dir()
     {
-        return std::path::PathBuf::from(home).join(rest);
+        return home.join(rest);
     }
     std::path::PathBuf::from(p)
+}
+
+/// Your home directory, on the platform you are actually on.
+///
+/// `HOME` is the Unix answer and simply absent on Windows, where the same
+/// directory is `USERPROFILE` — so a config saying `roots = ["~/projects"]`
+/// silently expanded to a literal `~` on Windows, and only did so where nobody
+/// was looking. `home_dir` knows both.
+fn home_dir() -> Option<std::path::PathBuf> {
+    #[allow(deprecated)] // un-deprecated in 1.86; the replacement is the same call
+    std::env::home_dir()
 }
 
 #[cfg(test)]
