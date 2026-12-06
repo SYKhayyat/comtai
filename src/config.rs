@@ -319,7 +319,27 @@ mod tests {
     #[test]
     fn home_expansion_leaves_ordinary_paths_alone() {
         assert_eq!(expand_home("/tmp/x"), std::path::PathBuf::from("/tmp/x"));
-        let home = std::env::var_os("HOME").unwrap_or_default();
-        assert_eq!(expand_home("~/p"), std::path::PathBuf::from(home).join("p"));
+        // An absolute path with no tilde comes back untouched on every platform,
+        // Windows included — which is the assertion that used to fail here.
+        assert_eq!(
+            expand_home(r"C:\projects"),
+            std::path::PathBuf::from(r"C:\projects")
+        );
+    }
+
+    #[test]
+    fn a_tilde_means_the_home_directory_wherever_that_is() {
+        // Windows has no `HOME`, which is exactly how this went wrong: the
+        // expansion quietly did nothing there, so `roots = ["~/projects"]`
+        // pointed at a literal directory named `~`. Ask the platform instead of
+        // assuming, and use the same source in the test as in the code — an
+        // oracle of my own assumptions would have passed.
+        let Some(home) = super::home_dir() else {
+            return; // a build with no home directory has nothing to assert
+        };
+        assert_eq!(expand_home("~/p"), home.join("p"));
+        // A bare `~` is left alone on purpose: it is not the shape this
+        // expands, and guessing would be worse than doing nothing.
+        assert_eq!(expand_home("~"), std::path::PathBuf::from("~"));
     }
 }
