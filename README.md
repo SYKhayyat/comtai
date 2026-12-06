@@ -152,7 +152,10 @@ comtai add "triage CI" --repo   # visible from every branch
 comtai start 3                  # mark in progress
 comtai done 3                   # done — cascades to everything nested under it
 comtai reopen 3                 # back to todo — does not cascade
+comtai park 3                   # put it away: hidden from the list, still there
+comtai unpark 3                 # bring it back to todo
 comtai edit 3 --title "…"       # sharpen a task instead of refiling it
+comtai add "rotate keys" -t priority:p0 --due +3d   # a tag, and a deadline
 comtai find refresh             # search every branch
 comtai ls --all                 # every branch, with a branch column
 comtai ls --orphaned            # tasks stranded on branches that are gone
@@ -171,16 +174,59 @@ default view is what's left rather than a growing monument to what isn't.
 
 ```sh
 comtai ls --done        # including everything finished before today
-comtai ls --state doing # one state only (todo | doing | done)
+comtai ls --parked      # the things you put aside
+comtai ls --state doing # one state only (todo | doing | parked | done)
 comtai ls --branch main # another branch without switching to it
 comtai ls --all         # every branch at once, with a branch column
+comtai ls -t auth       # only tasks tagged auth (`-t priority:p1` is exact)
 comtai find auth --here # find spans all branches; --here narrows it
 ```
 
-Reading a row: `#id`, a state glyph (`○` todo, `●` doing, `✓` done), the title,
-`done/total` when a task has subtasks, then the optional columns — branch,
-`file:line`, `[actor]` — and how long ago it last changed. Columns you aren't
-using don't appear at all.
+`parked` is the state for "not now, not never". It is hidden from the default
+list like `done` is — the difference is that a parked task has not happened and
+will come back.
+
+Reading a row: `#id`, a state glyph (`○` todo, `●` doing, `◌` parked, `✓` done),
+the title, `done/total` when a task has subtasks, then the optional columns —
+`[tags]`, branch, `file:line`, `[actor]`, the deadline (`due 3d`, `late 2d` in
+red) — and how long ago it last changed. Columns you aren't using don't appear
+at all.
+
+### Tags, deadlines and your own order
+
+A tag is free text. What a tag *means* is declared in `.comtai/config.toml`,
+which is where the sorting gets interesting:
+
+```toml
+# An ordered tag: p0 is more urgent than p1, whatever the alphabet says.
+[tags.priority]
+kind = "ordered"
+values = ["p0", "p1", "p2", "p3"]
+
+# A number: 9 sorts before 10.
+[tags.score]
+kind = "number"
+
+# A named sort, composed from keys.
+[sort.ship]
+keys = ["state", "tag:priority", "due", "created"]
+```
+
+```sh
+comtai ls --sort ship                    # the sort you just defined
+comtai ls --sort "tag:score,due"         # or compose keys inline, no config
+comtai ls --sort due --reverse           # deadlines, latest first
+default-sort = "ship"                    # in config.toml: always
+comtai sorts                             # what keys and tags exist here
+```
+
+Built-in keys: `id`, `created`, `updated`, `due`, `state`, `title`, `branch`,
+`file`, `actor`, and `tag:<name>` for any tag. Siblings are sorted and children
+stay under their parent — the tree never interleaves. Undated and untagged tasks
+sort last in both directions, because a missing value is not an extreme one.
+
+A broken `config.toml` is reported and ignored, never fatal: a typo in an
+optional file must not lock you out of your own task list.
 
 Filtering never leaves a subtask floating: when a match is nested, its
 ancestors come along to hold it in place, dimmed, and are marked
@@ -257,6 +303,17 @@ A scan only closes tasks filed from the branch you're on. Your working tree
 holds one branch's files, so a marker living on `feat/x` is simply absent while
 you're on `main` — that's not the same as deleted, and closing it would be
 unrecoverable.
+
+Only source is read. Prose is skipped by default — a document that *mentions* a
+marker is not a task, and harvesting your own write-up about `TODO(comtai)` was
+the first false positive this rule removed. `--all-files` reads documents too,
+and `[scan] include`/`exclude` in `config.toml` narrows or widens the set by glob:
+
+```sh
+comtai scan --all-files          # documents too
+comtai scan --include "src/**"   # one tree only
+comtai scan --exclude "**/generated/*.rs"
+```
 
 ### Closing from commits
 
@@ -394,6 +451,25 @@ Attribution comes from `--actor`/`-A`, or `COMTAI_ACTOR` in the environment, whi
 is the one to set for an agent. `--global` works on the global list from inside
 a repo; both are accepted by every command.
 
+## The post-commit hook
+
+Installed by `comtai init` (decline with `--no-hook`, manage later with
+`comtai hook`). After every commit it runs `comtai sync` and `comtai scan`, which
+is the difference between a feature that works and a feature you have to
+remember: commit messages close tasks by themselves, and `TODO(comtai)` markers
+file themselves.
+
+It never blocks a commit, never prints, and does nothing at all when `comtai` is
+not on `PATH`. If a `post-commit` hook was already there, it is moved to
+`post-commit.pre-comtai` and still runs — installing comtai cannot silently
+disable somebody's deploy hook.
+
+```sh
+comtai hook            # is it installed, and what is it shadowing
+comtai hook install
+comtai hook uninstall  # restores the hook it displaced
+```
+
 ## Hooks
 
 Git's model: an executable in `.comtai/hooks/`, in whatever language you like.
@@ -429,7 +505,7 @@ writes a `.comtai/README.md` describing the directory to whoever opens it next.
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "next_id": 5,
   "last_commit": "9f3c1ab4d0e2f6a8b1c3d5e7f9a0b2c4d6e8f012",
   "tasks": [
@@ -442,6 +518,8 @@ writes a `.comtai/README.md` describing the directory to whoever opens it next.
       "parent": 1,
       "location": { "file": "src/auth.rs", "line": 88 },
       "actor": "claude",
+      "tags": ["priority:p0", "area:auth"],
+      "due": "2026-12-20",
       "origin": { "kind": "manual" },
       "created": "2026-08-09T14:37:02Z",
       "updated": "2026-08-09T14:37:02Z"
@@ -462,8 +540,10 @@ writes a `.comtai/README.md` describing the directory to whoever opens it next.
 }
 ```
 
-`state` is `todo`, `doing` or `done`. An absent `branch` means repo-wide; an
-absent `parent` means a root task. Ids are never reused, so deleting a task
+`state` is `todo`, `doing`, `parked` or `done`. An absent `branch` means
+repo-wide; an absent `parent` means a root task; absent `tags` or `due` mean
+there are none. `due` is a date, not a timestamp: a deadline is a day, and an
+hour of it is a false precision nobody maintains. Ids are never reused, so deleting a task
 doesn't free its number. Nesting is stored as a parent pointer rather than
 nested children, which keeps every task addressable by a flat id and makes a
 re-nest a one-field write.
@@ -487,20 +567,27 @@ file rather than reject it; `comtai` already imports the pre-0.1 format on sight
 per line, rotated once it gets large, so it records history without growing
 without bound.
 
-By default the list is **local only**. `comtai` adds `.comtai/` to
-`.git/info/exclude` (per-clone and untracked) rather than editing your
-`.gitignore`. So branch switching never touches your tasks, merges never
-conflict on them, and your todo list never lands in a PR diff.
+By default the list is **shared**: it is a normal tracked file, so it travels with
+the repo, survives a clone, and is the same list your teammate and your agent see.
+Per-clone state (`log.jsonl`, `lock`, temp files) is kept out by a `.gitignore`
+inside `.comtai/`.
 
-The cost is that a local list doesn't travel: clone the repo somewhere else and
-your tasks stay behind.
+That makes it a normal tracked file in one respect worth knowing about: **it is
+committed with the work it describes**. If you leave it dirty and switch
+branches, git refuses — as it does for any modified tracked file. Commit it
+alongside the change (`git commit -a` does it), or stash it.
 
-### Sharing the list
+### Keeping it local instead
 
 ```sh
-comtai share   # stop excluding it, then `git add .comtai` and commit
-comtai unshare # back to local-only
+comtai init --local   # at creation time: never commit the list
+comtai unshare        # later: back to local-only, via .git/info/exclude
+comtai share          # and back to shared
 ```
+
+A local list never lands in a PR diff and never blocks a branch switch. The cost
+is that it does not travel: clone the repo somewhere else and your tasks stay
+behind.
 
 `comtai share` lifts the exclusion and writes a `.comtai/.gitignore` so that
 `tasks.json` and your hooks travel while the journal — an append-only record of
@@ -529,6 +616,24 @@ you get one list under your platform's data directory:
 Nothing there is branch-scoped, since there's no branch to scope to. `comtai path`
 prints wherever the list landed, whichever kind it is.
 
+### Across repositories
+
+`comtai ls --everywhere` reads the list in every repository under your configured
+roots and prints them grouped — the answer to "what should I ship this week"
+without `cd`-ing into nine projects:
+
+```sh
+# in a config.toml (per repo) — or omit it and the parent of the current repo is used
+roots = ["~/projects", "~/ink-land"]
+
+comtai ls --everywhere
+comtai ls --everywhere --json
+```
+
+It reads, never writes: each repository keeps its own file, its own ids and its
+own lock. A repository whose list cannot be read is skipped with a note rather
+than aborting the whole answer.
+
 ### Hand-editing and concurrency
 
 The format is meant to be read and hand-edited. On load, `comtai` repairs what a
@@ -546,20 +651,23 @@ Every command takes `--json`, `--actor <who>`/`-A` and `--global`.
 
 | Command | What it does |
 | --- | --- |
-| `comtai` / `comtai ls` | This branch's tasks. `--all`, `--branch`, `--state`, `--done`, `--orphaned` |
-| `comtai add <title>` | File one. `--note`, `--file path:line`, `--parent <id>`, `--repo`, `--start` |
+| `comtai` / `comtai ls` | This branch's tasks. `--all`, `--branch`, `--state`, `--done`, `--parked`, `--tag`, `--sort`, `--reverse`, `--orphaned`, `--everywhere` |
+| `comtai add <title>` | File one. `--note`, `--file path:line`, `--parent <id>`, `--repo`, `--start`, `-t/--tag`, `--due` |
 | `comtai start` / `done` / `reopen <ids…>` | Change state. `done` cascades down; `reopen` doesn't |
-| `comtai edit <id>` | `--title`, `--note`, `--file`, `--state` — only what you pass changes |
+| `comtai park` / `unpark <ids…>` | Put away, or bring back. `park` cascades down like `done` |
+| `comtai edit <id>` | `--title`, `--note`, `--file`, `--state`, `--tag`, `--untag`, `--due`, `--clear-due` — only what you pass changes |
+| `comtai sorts` | The built-in sort keys, your config's named sorts, and your tags |
 | `comtai rm <ids…>` | Delete. `-r` required when the task has subtasks |
 | `comtai move <id>` | `--under <id>` to re-nest, `--root` to detach |
 | `comtai scope <ids…>` | `--repo`, `--branch <name>` or `--here` |
 | `comtai find <query>` | Search titles, notes and paths across branches. `--here` to narrow |
-| `comtai scan` | Harvest `TODO(comtai):` markers. `-n` for a dry run |
+| `comtai scan` | Harvest `TODO(comtai):` markers. `-n` dry run, `--all-files`, `--include`, `--exclude` |
 | `comtai sync` | Close tasks named by new commits. `--rescan` re-reads the last 50, `-n` dry run |
 | `comtai log` | Who changed what. `-n <count>` (default 20) |
 | `comtai path` | Where the list is stored; `--json` adds branch and shared status |
 | `comtai share` / `unshare` | Commit the list with the repo, or stop |
-| `comtai init` | Create `.comtai/` with a sample hook and a README |
+| `comtai init` | Create `.comtai/` with a config template, README and the git hook. `--local`, `--no-hook` |
+| `comtai hook [install\|uninstall\|status]` | The `post-commit` hook that runs `sync` and `scan` |
 | `comtai mcp` | Serve the list to an agent over MCP (stdio) |
 
 Aliases: `a` for `add`, `ls` for `list`, `f` for `find`, `d` for `done`, `mv`
@@ -626,11 +734,12 @@ Windows charges roughly ten times as much for. See
 
 ## Status
 
-0.1, and young. Everything documented here is covered by the test suite and
-driven end to end in CI on Linux and Windows, but it has not been through a
-long stretch of real daily use yet — expect the rough edges that only turn up
-that way. The on-disk format is versioned and will be migrated rather than
-broken.
+0.2, and no longer brand new: it has run as a daily tool on real repositories for
+a month, and most of what is in this version came from that — the sort, the tags,
+the parked state and the git hook all exist because their absence showed up in
+use. Everything documented here is covered by the test suite and driven end to
+end in CI on Linux and Windows. The on-disk format is versioned and is migrated
+rather than broken (0.2 reads and rewrites a 0.1 file on sight).
 
 ## License
 

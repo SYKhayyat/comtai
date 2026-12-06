@@ -157,7 +157,10 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "all": { "type": "boolean", "description": "Every branch, not just the current one" },
-                    "include_done": { "type": "boolean", "description": "Include completed tasks" }
+                    "include_done": { "type": "boolean", "description": "Include completed tasks" },
+                    "include_parked": { "type": "boolean", "description": "Include parked (someday) tasks" },
+                    "tag": { "type": "string", "description": "Only tasks carrying this tag; `priority` matches any value of it" },
+                    "sort": { "type": "string", "description": "Sort keys, comma-separated: id, created, updated, due, state, title, branch, file, actor, tag:<name>" }
                 }
             }
         },
@@ -174,7 +177,9 @@ fn tool_definitions() -> Value {
                     "note": { "type": "string", "description": "Detail, context, reproduction" },
                     "file": { "type": "string", "description": "Location as path or path:line" },
                     "parent": { "type": "integer", "description": "Id of a task to nest this under" },
-                    "repo": { "type": "boolean", "description": "Visible on every branch, not just this one" }
+                    "repo": { "type": "boolean", "description": "Visible on every branch, not just this one" },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Labels, e.g. [\"priority:p1\", \"area:auth\"]" },
+                    "due": { "type": "string", "description": "Deadline: 2026-12-20, today, or +3d" }
                 },
                 "required": ["title"]
             }
@@ -227,9 +232,11 @@ fn tool_definitions() -> Value {
                     "file": { "type": "string", "description": "Location as path or path:line" },
                     "state": {
                         "type": "string",
-                        "enum": ["todo", "doing", "done"],
-                        "description": "Setting this to done also closes everything nested under the task"
-                    }
+                        "enum": ["todo", "doing", "parked", "done"],
+                        "description": "done closes everything nested under the task; parked puts it away without finishing it"
+                    },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Replaces the tag set" },
+                    "due": { "type": "string", "description": "Deadline: 2026-12-20, today, +3d, or empty to clear" }
                 },
                 "required": ["id"]
             }
@@ -334,11 +341,49 @@ fn call_tool(name: &str, args: &Value, global: bool) -> Result<String> {
                 .get("include_done")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let include_parked = args
+                .get("include_parked")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let tag = args
+                .get("tag")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let branch = store.scope.branch().map(str::to_owned);
 
-            let rows = store.tree(|t| {
-                (all || Store::in_scope(t, branch.as_deref())) && (include_done || !t.is_done())
+            let mut rows = store.tree(|t| {
+                let visible_state = match t.state {
+                    State::Done => include_done,
+                    State::Parked => include_parked,
+                    _ => true,
+                };
+                let visible_tag = tag.is_none_or(|want| {
+                    t.tags.iter().any(|have| {
+                        if want.contains(':') {
+                            have.eq_ignore_ascii_case(want)
+                        } else {
+                            have.split_once(':').map_or_else(
+                                || have.eq_ignore_ascii_case(want),
+                                |(name, _)| name.eq_ignore_ascii_case(want),
+                            )
+                        }
+                    })
+                });
+                (all || Store::in_scope(t, branch.as_deref())) && visible_state && visible_tag
             });
+
+            // A configured default sort must apply here too, or the agent and
+            // the human see two different orders for the same list.
+            let (cfg, _) = crate::config::Config::load(store.dir());
+            let requested = args.get("sort").and_then(Value::as_str);
+            let resolved = match requested {
+                Some(spec) => Some(crate::sort::resolve(spec, &cfg, false)?),
+                None => crate::sort::default_for(&cfg).transpose()?,
+            };
+            if let Some(resolved) = resolved {
+                rows = crate::sort::sort_rows(rows, &resolved, &cfg);
+            }
             let payload: Vec<Value> = rows
                 .iter()
                 .map(|r| {
@@ -364,10 +409,7 @@ fn call_tool(name: &str, args: &Value, global: bool) -> Result<String> {
                 .context("title is required and must not be empty")?
                 .to_string();
 
-            let parent = args
-                .get("parent")
-                .and_then(Value::as_u64)
-                .map(|v| v as u32);
+            let parent = args.get("parent").and_then(Value::as_u64).map(|v| v as u32);
             let repo_wide = args.get("repo").and_then(Value::as_bool).unwrap_or(false);
 
             let branch = match parent {
@@ -394,6 +436,20 @@ fn call_tool(name: &str, args: &Value, global: bool) -> Result<String> {
             t.branch = branch;
             t.location = location;
             t.actor = who.clone();
+            if let Some(tags) = args.get("tags").and_then(Value::as_array) {
+                let flat: Vec<String> = tags
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                t.set_tags(flat);
+            }
+            t.due = args
+                .get("due")
+                .and_then(Value::as_str)
+                .map(|d| crate::task::parse_due(d, now))
+                .transpose()
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             store.insert(t.clone());
             store.save()?;
 
@@ -406,7 +462,13 @@ fn call_tool(name: &str, args: &Value, global: bool) -> Result<String> {
                     .branch(t.branch.as_deref())],
             );
             // Divert: our stdout is the JSON-RPC frame stream.
-            hooks::fire(store.dir(), "post-add", &t, who.as_deref(), hooks::Output::Divert);
+            hooks::fire(
+                store.dir(),
+                "post-add",
+                &t,
+                who.as_deref(),
+                hooks::Output::Divert,
+            );
 
             Ok(serde_json::to_string_pretty(&t)?)
         }
@@ -477,11 +539,29 @@ fn call_tool(name: &str, args: &Value, global: bool) -> Result<String> {
                 .transpose()
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-            if title.is_none() && note.is_none() && location.is_none() && state.is_none() {
-                anyhow::bail!("nothing to change (pass title, note, file or state)");
+            let tags = args.get("tags").and_then(Value::as_array).map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            });
+            let due = args.get("due").and_then(Value::as_str);
+
+            if title.is_none()
+                && note.is_none()
+                && location.is_none()
+                && state.is_none()
+                && tags.is_none()
+                && due.is_none()
+            {
+                anyhow::bail!("nothing to change (pass title, note, file, state, tags or due)");
             }
 
-            let edits = title.is_some() || note.is_some() || location.is_some();
+            let edits = title.is_some()
+                || note.is_some()
+                || location.is_some()
+                || tags.is_some()
+                || due.is_some();
             if edits {
                 let task = store.get_mut(id).expect("checked above");
                 if let Some(title) = title {
@@ -497,6 +577,17 @@ fn call_tool(name: &str, args: &Value, global: bool) -> Result<String> {
                 }
                 if let Some(loc) = location {
                     task.location = Some(loc);
+                }
+                if let Some(tags) = tags {
+                    task.set_tags(tags);
+                }
+                if let Some(due) = due {
+                    // Empty string clears the deadline; anything else must parse.
+                    task.due = if due.trim().is_empty() {
+                        None
+                    } else {
+                        Some(crate::task::parse_due(due, now).map_err(|e| anyhow::anyhow!("{e}"))?)
+                    };
                 }
                 task.updated = now;
             }
@@ -552,7 +643,9 @@ fn call_tool(name: &str, args: &Value, global: bool) -> Result<String> {
                 .iter()
                 .filter(|t| {
                     t.title.to_lowercase().contains(&needle)
-                        || t.note.as_ref().is_some_and(|n| n.to_lowercase().contains(&needle))
+                        || t.note
+                            .as_ref()
+                            .is_some_and(|n| n.to_lowercase().contains(&needle))
                         || t.location
                             .as_ref()
                             .is_some_and(|l| l.to_string().to_lowercase().contains(&needle))

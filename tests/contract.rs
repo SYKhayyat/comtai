@@ -23,27 +23,50 @@ const README: &str = include_str!("../README.md");
 /// keys is the whole model and not just the fields a plain `comtai add` sets.
 fn exercised(name: &str) -> std::path::PathBuf {
     let dir = repo(name);
-    write(&dir, "src.rs", "// TODO(comtai): harvested, so origin is a scan\n");
+    write(
+        &dir,
+        "src.rs",
+        "// TODO(comtai): harvested, so origin is a scan\n",
+    );
     git_ok(&dir, &["add", "-A"]);
     git_ok(&dir, &["commit", "-qm", "init"]);
 
     // Plain: only the required fields.
     comtai_ok(&dir, &["add", "a plain task"]);
     // note, location, parent, actor.
-    comtai_ok(&dir, &[
-        "add",
-        "a detailed task",
-        "--note",
-        "the long version",
-        "--file",
-        "src.rs:1",
-        "--parent",
-        "1",
-        "--actor",
-        "claude",
-    ]);
+    comtai_ok(
+        &dir,
+        &[
+            "add",
+            "a detailed task",
+            "--note",
+            "the long version",
+            "--file",
+            "src.rs:1",
+            "--parent",
+            "1",
+            "--actor",
+            "claude",
+        ],
+    );
     // No branch at all: repo-wide.
     comtai_ok(&dir, &["add", "a repo-wide task", "--repo"]);
+    // tags + due, and the parked state, so the whole model is on the record.
+    comtai_ok(
+        &dir,
+        &[
+            "add",
+            "a labelled task",
+            "--tag",
+            "priority:p1",
+            "--tag",
+            "area:auth",
+            "--due",
+            "2026-12-20",
+        ],
+    );
+    comtai_ok(&dir, &["add", "a parked task"]);
+    comtai_ok(&dir, &["park", "5"]);
     // origin = scan, actor = scan.
     comtai_ok(&dir, &["scan"]);
     // closed_by: a commit that closes a task by reference.
@@ -71,7 +94,16 @@ fn every_emitted_field_appears_in_the_readme() {
 
     // The fixture is worth nothing if it didn't actually produce the optional
     // fields, so assert the hard-won ones are present before checking the docs.
-    for expected in ["origin", "actor", "note", "closed_by", "location", "parent"] {
+    for expected in [
+        "origin",
+        "actor",
+        "note",
+        "closed_by",
+        "location",
+        "parent",
+        "tags",
+        "due",
+    ] {
         assert!(
             keys.contains(expected),
             "the fixture never produced {expected:?}, so this test proves nothing; got {keys:?}"
@@ -103,8 +135,22 @@ fn the_readme_does_not_document_fields_that_no_longer_exist() {
     // `next_id` and `tasks` belong to the file, not to a task.
     let file_level = ["version", "next_id", "tasks", "file", "line", "kind", "key"];
     let stale: Vec<&str> = [
-        "id", "title", "note", "state", "parent", "branch", "location", "actor", "origin",
-        "closed_by", "created", "updated", "depth", "context",
+        "id",
+        "title",
+        "note",
+        "state",
+        "parent",
+        "branch",
+        "location",
+        "actor",
+        "origin",
+        "closed_by",
+        "created",
+        "updated",
+        "depth",
+        "context",
+        "tags",
+        "due",
     ]
     .into_iter()
     .filter(|k| README.contains(&format!("\"{k}\"")))
@@ -155,9 +201,9 @@ fn path_json_does_not_mix_separators() {
     let path = comtai_json(&dir, &["path"]);
 
     for field in ["dir", "tasks"] {
-        let value = path[field].as_str().unwrap_or_else(|| {
-            panic!("comtai path --json has no string {field:?}: {path}")
-        });
+        let value = path[field]
+            .as_str()
+            .unwrap_or_else(|| panic!("comtai path --json has no string {field:?}: {path}"));
         assert!(
             !(value.contains('/') && value.contains('\\')),
             "comtai path --json {field:?} mixes separators: {value:?}"

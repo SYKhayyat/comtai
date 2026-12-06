@@ -30,7 +30,12 @@ use crate::task::{State, Task};
 /// Bumped only for changes that need a migration. Readers must tolerate a
 /// *lower* version by filling defaults, and refuse a higher one rather than
 /// silently discarding fields they don't understand.
-pub const FORMAT_VERSION: u32 = 1;
+///
+/// 2 added `tags`, `due` and the `parked` state. All three are additive, so a
+/// version 1 file loads unchanged — which is why the migration is a version bump
+/// and nothing else. The case worth protecting is an old comtai reading a new
+/// file, and [`parse`] protects it by refusing rather than rewriting.
+pub const FORMAT_VERSION: u32 = 2;
 
 /// The task list's path relative to the repo root, for the git queries that
 /// decide whether it is shared.
@@ -60,7 +65,7 @@ repo to see it, or `comtai --help` for the rest.
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "next_id": 4,
   "tasks": [
     {
@@ -70,6 +75,8 @@ repo to see it, or `comtai --help` for the rest.
       "branch": "feat/auth",
       "parent": 1,
       "location": { "file": "src/auth.rs", "line": 88 },
+      "tags": ["priority:p0", "area:auth"],
+      "due": "2026-12-20",
       "created": "2026-08-09T14:37:02Z",
       "updated": "2026-08-09T14:37:02Z"
     }
@@ -77,8 +84,11 @@ repo to see it, or `comtai --help` for the rest.
 }
 ```
 
-`state` is `todo`, `doing` or `done`. `branch` absent means the task is
+`state` is `todo`, `doing`, `parked` or `done`. `branch` absent means the task is
 repo-wide and shows on every branch. `parent` absent means it is a root task.
+`tags` is a free-form list of labels and `due` is a `YYYY-MM-DD` date. `parked`
+and `done` tasks are hidden from the default view — reach for `comtai ls --parked`
+and `comtai ls --done`.
 
 Edit it by hand if you like. On load, comtai repairs duplicate ids, parents that
 do not exist, and parent cycles, reporting each repair on stderr. Ids are never
@@ -86,17 +96,44 @@ reused, so deleting a task does not free its number.
 
 ## Is this committed?
 
-By default, no: `comtai` adds `.comtai/` to `.git/info/exclude`, which is per-clone
-and untracked. That keeps the list out of pull requests and out of merge
-conflicts, at the cost of it not surviving a clone.
+By default, yes. The task list is meant to travel with the repo — that is what
+makes it the same list your teammate and your agent see — so a new `.comtai/` is
+left visible to git. Per-clone state (`log.jsonl`, `lock`, temp files) is kept
+out by the `.gitignore` in this directory.
 
-Run `comtai share` to commit it instead, and `comtai unshare` to go back.
+`comtai unshare` goes back to a local-only list that is never committed
+(`comtai init --local` does the same at creation time); `comtai share` returns.
+
+## config.toml
+
+Optional. Declares what your tags mean — `number`, `ordered` with explicit
+values, `date`, or `text` — and composes them into named sorts:
+
+```toml
+[sort.ship]
+keys = ["state", "tag:priority", "due", "created"]
+
+[tags.priority]
+kind = "ordered"
+values = ["p0", "p1", "p2", "p3"]
+```
+
+Then `comtai ls --sort ship`, or make it the default with `default-sort = "ship"`.
+`comtai sorts` prints the built-in keys and anything you have declared. A broken
+config is reported and ignored, never fatal.
+
+## Git hook
+
+`comtai init` installs a `post-commit` hook that runs `comtai sync` and
+`comtai scan`, so commit messages close tasks and `TODO(comtai)` markers file
+themselves without you having to remember. It never blocks a commit, and is a
+no-op when `comtai` is not on `PATH`. Manage it with `comtai hook`.
 
 ## Hooks
 
 An executable named for the event, in `hooks/`, in any language:
 
-    post-add  post-done  post-start  post-reopen  post-rm
+    post-add  post-done  post-start  post-park  post-reopen  post-rm
 
 The task arrives as JSON on stdin, and in `COMTAI_EVENT`, `COMTAI_TASK_ID`,
 `COMTAI_TASK_TITLE`, `COMTAI_TASK_STATE`, `COMTAI_BRANCH`, `COMTAI_ACTOR` and
@@ -287,13 +324,26 @@ impl Store {
 
     /// Whether the list travels with the repo.
     ///
-    /// Answered by asking git, not by a flag of our own — see
-    /// [`Repo::is_tracked`]. Always false outside a repo, where there is
-    /// nothing for the list to travel with.
+    /// Answered by asking git, not by a flag of our own: "shared" means *nothing
+    /// is ignoring this file*, so the next commit carries it. Asking whether it
+    /// is already tracked instead would report `false` for the whole window
+    /// between `comtai add` and `git commit`, which is exactly the window where
+    /// the user is deciding whether to commit it.
+    ///
+    /// A project `.gitignore` naming `.comtai/` makes this false, and truthfully
+    /// so — those tasks will not travel no matter what we do to `info/exclude`.
+    /// Always false outside a repo, where there is nothing to travel with.
     pub fn is_shared(&self) -> bool {
         self.scope
             .repo()
-            .is_some_and(|r| r.is_tracked(REL_TASKS))
+            .is_some_and(|r| r.ignore_source(REL_TASKS).is_none())
+    }
+
+    /// Whether git has already committed the list. Distinct from
+    /// [`Self::is_shared`]: a list can be shared (nothing ignores it) and still
+    /// be uncommitted.
+    pub fn is_tracked(&self) -> bool {
+        self.scope.repo().is_some_and(|r| r.is_tracked(REL_TASKS))
     }
 
     /// Writes the ignore file that keeps per-clone state out of a shared list.
@@ -332,6 +382,26 @@ impl Store {
     pub fn require(&self, id: u32) -> Result<&Task> {
         self.get(id)
             .ok_or_else(|| anyhow::anyhow!("no task #{id} (try `comtai ls --all`)"))
+    }
+
+    /// The first task that says the same thing as `title`, if there is one.
+    ///
+    /// Used to *warn* on a duplicate, never to refuse: the same words can be a
+    /// genuinely new task ("add tests" on a second module), and a tool that
+    /// overrules you about your own list is worse than one that repeats itself.
+    ///
+    /// Matching is normalized but not fuzzy on purpose — prefix and edit-distance
+    /// matching flags `C1:` against `C2:`, which are different tasks.
+    pub fn duplicate_of(&self, title: &str, branch: Option<&str>) -> Option<&Task> {
+        let want = crate::task::normalize_title(title);
+        if want.is_empty() {
+            return None;
+        }
+        // Narrow to the list you can actually see: a duplicate on another branch
+        // is a different piece of work by construction.
+        self.data.tasks.iter().find(|t| {
+            t.branch.as_deref() == branch && crate::task::normalize_title(&t.title) == want
+        })
     }
 
     pub fn insert(&mut self, mut task: Task) -> u32 {
@@ -692,10 +762,16 @@ impl Store {
             None => Some(Lock::acquire(&self.dir)?),
         };
 
-        if first_time
-            && let Scope::Repo(repo) = &self.scope
-        {
-            repo.ensure_excluded();
+        if first_time && let Scope::Repo(_) = &self.scope {
+            // Shared by default: the list is meant to travel with the repo, so a
+            // new `.comtai/` is left visible to git and only per-clone state is
+            // ignored. Excluding the whole directory — which is what this used to
+            // do — quietly turned the one feature that distinguishes comtai into
+            // a machine-local scratch file nobody else could see.
+            //
+            // `comtai init --local` and `comtai unshare` are the opt-outs, and
+            // they write the `info/exclude` entry themselves.
+            let _ = self.write_local_gitignore();
         }
 
         let path = self.path();
@@ -845,7 +921,10 @@ fn repair(data: &mut Data, warnings: &mut Vec<String>) -> bool {
         if let Some(p) = task.parent
             && !ids.contains(&p)
         {
-            warnings.push(format!("#{} pointed at missing parent #{p}; detached", task.id));
+            warnings.push(format!(
+                "#{} pointed at missing parent #{p}; detached",
+                task.id
+            ));
             task.parent = None;
         }
         if task.parent == Some(task.id) {
@@ -876,13 +955,18 @@ fn repair(data: &mut Data, warnings: &mut Vec<String>) -> bool {
         ));
     }
 
-    if data.version < FORMAT_VERSION {
+    // A version bump is a change to the file even when nothing was repaired, and
+    // it has to be written back: otherwise a read-only command re-migrates in
+    // memory forever and the file on disk keeps saying 1.
+    let needed_migration = data.version < FORMAT_VERSION;
+    if needed_migration {
         data.version = FORMAT_VERSION;
     }
 
-    // Every repair above records a warning, so "did we change anything" and
-    // "did we have anything to say" are the same question.
-    warnings.len() > before
+    // Every repair above records a warning, so for the repairs themselves "did we
+    // change anything" and "did we have anything to say" are one question. The
+    // migration is the exception, and is tracked on its own.
+    warnings.len() > before || needed_migration
 }
 
 /// Every parent cycle in the list, each as the ids that form the loop.
@@ -960,7 +1044,9 @@ fn global_dir() -> Result<PathBuf> {
                 .join("Local")
                 .join("comtai"));
         }
-        bail!("cannot locate an application data directory (LOCALAPPDATA and USERPROFILE are unset)")
+        bail!(
+            "cannot locate an application data directory (LOCALAPPDATA and USERPROFILE are unset)"
+        )
     }
     #[cfg(not(windows))]
     {
@@ -972,7 +1058,10 @@ fn global_dir() -> Result<PathBuf> {
         if let Ok(home) = std::env::var("HOME")
             && !home.is_empty()
         {
-            return Ok(PathBuf::from(home).join(".local").join("share").join("comtai"));
+            return Ok(PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("comtai"));
         }
         bail!("cannot locate a data directory (XDG_DATA_HOME and HOME are unset)")
     }
@@ -1273,7 +1362,10 @@ mod tests {
         t.branch = Some("main".into());
         let mut store = store_with(vec![t]);
         assert!(
-            store.set_scope(1, Some("main"), Utc::now()).unwrap().is_empty(),
+            store
+                .set_scope(1, Some("main"), Utc::now())
+                .unwrap()
+                .is_empty(),
             "moving a task where it already is is not a change"
         );
     }
@@ -1321,9 +1413,18 @@ mod tests {
         // Match only the deepest task; its ancestors must come along.
         let rows = store.tree(|t| t.id == 3);
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows.iter().map(|r| r.task.id).collect::<Vec<_>>(), vec![1, 2, 3]);
-        assert_eq!(rows.iter().map(|r| r.depth).collect::<Vec<_>>(), vec![0, 1, 2]);
-        assert!(rows[0].context, "unmatched ancestor should be marked context");
+        assert_eq!(
+            rows.iter().map(|r| r.task.id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.depth).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert!(
+            rows[0].context,
+            "unmatched ancestor should be marked context"
+        );
         assert!(!rows[2].context, "the match itself is not context");
     }
 

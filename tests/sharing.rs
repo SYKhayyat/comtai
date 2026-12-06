@@ -1,9 +1,10 @@
 //! `comtai share` / `comtai unshare` — whether the task list travels.
 //!
-//! The default is a local-only list, which means it dies with the working copy:
-//! clone the repo somewhere else and the tasks are gone. These tests pin down
-//! the opt-in, and the one assertion that actually matters is that a clone can
-//! see the list.
+//! Sharing is the default: a list nobody else can see cannot be the list your
+//! agent writes to or the one your other machine pulls. `comtai unshare` (or
+//! `comtai init --local`) is the opt-out, for anyone who would rather keep tasks
+//! out of pull requests. The assertion that matters most is the last one: a clone
+//! must see the list.
 
 mod common;
 
@@ -21,15 +22,15 @@ fn a_shared_list_survives_a_clone() {
 
     assert_eq!(
         comtai_json(&origin, &["path"])["shared"],
-        false,
-        "local-only is the default"
+        true,
+        "a new list is shared by default, so it can travel at all"
+    );
+    assert!(
+        origin.join(".comtai/.gitignore").exists(),
+        "the journal and lock stay local even when the list is shared"
     );
 
     comtai_ok(&origin, &["share"]);
-    assert!(
-        origin.join(".comtai/.gitignore").exists(),
-        "share must keep per-clone state out of the shared list"
-    );
 
     git_ok(&origin, &["add", ".comtai"]);
     git_ok(&origin, &["commit", "-qm", "track the task list"]);
@@ -127,24 +128,96 @@ fn unshare_puts_the_exclude_back_and_share_can_undo_it_again() {
 
     let exclude = dir.join(".git/info/exclude");
     assert!(
-        std::fs::read_to_string(&exclude).unwrap_or_default().contains(".comtai/"),
-        "the default is local-only"
-    );
-
-    comtai_ok(&dir, &["share"]);
-    assert!(
-        !std::fs::read_to_string(&exclude).unwrap_or_default().contains(".comtai/"),
-        "share must lift the exclusion"
+        !std::fs::read_to_string(&exclude)
+            .unwrap_or_default()
+            .contains(".comtai/"),
+        "shared is the default, so nothing is excluded"
     );
 
     comtai_ok(&dir, &["unshare"]);
     assert!(
-        std::fs::read_to_string(&exclude).unwrap_or_default().contains(".comtai/"),
-        "unshare must restore it"
+        std::fs::read_to_string(&exclude)
+            .unwrap_or_default()
+            .contains(".comtai/"),
+        "unshare must write the exclusion"
+    );
+
+    comtai_ok(&dir, &["share"]);
+    assert!(
+        !std::fs::read_to_string(&exclude)
+            .unwrap_or_default()
+            .contains(".comtai/"),
+        "share must lift the exclusion again"
     );
 
     // And round-tripping must not have eaten anyone else's patterns.
-    comtai_ok(&dir, &["share"]);
+    comtai_ok(&dir, &["unshare"]);
+    cleanup(&dir);
+}
+
+#[test]
+fn init_local_is_the_documented_way_to_keep_a_list_off_git() {
+    // The opt-out exists because a tracked list is a normal tracked file: it is
+    // committed with the work it describes, and a dirty one blocks `git switch`.
+    let dir = repo("share-init-local");
+    comtai_ok(&dir, &["init", "--local"]);
+
+    let exclude = std::fs::read_to_string(dir.join(".git/info/exclude")).unwrap_or_default();
+    assert!(exclude.contains(".comtai/"), "init --local must exclude it");
+    assert_eq!(comtai_json(&dir, &["path"])["shared"], false);
+    cleanup(&dir);
+}
+
+#[test]
+fn init_installs_the_post_commit_hook_and_no_hook_declines() {
+    let dir = repo("share-init-hook");
+    comtai_ok(&dir, &["init"]);
+    let hook = dir.join(".git/hooks/post-commit");
+    let body = std::fs::read_to_string(&hook).expect("init must install the hook");
+    assert!(
+        body.contains("comtai sync"),
+        "the hook runs sync:
+{body}"
+    );
+    assert!(
+        body.contains("comtai scan"),
+        "and scan:
+{body}"
+    );
+    assert!(body.contains("exit 0"), "and never blocks a commit");
+
+    let other = repo("share-init-no-hook");
+    comtai_ok(&other, &["init", "--no-hook"]);
+    assert!(
+        !other.join(".git/hooks/post-commit").exists(),
+        "--no-hook must not install one"
+    );
+    cleanup(&dir);
+    cleanup(&other);
+}
+
+#[test]
+fn installing_the_hook_does_not_lose_the_one_that_was_there() {
+    // Silently disabling somebody's deploy hook is the failure mode worth a test.
+    let dir = repo("share-hook-preserve");
+    let hooks = dir.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::fs::write(hooks.join("post-commit"), "#!/bin/sh\necho mine\n").unwrap();
+
+    let reported = comtai_json(&dir, &["hook", "install"]);
+    assert_eq!(reported["displaced_existing"], true);
+    let backup = std::fs::read_to_string(hooks.join("post-commit.pre-comtai")).unwrap();
+    assert!(backup.contains("echo mine"), "the old hook must survive");
+
+    let ours = std::fs::read_to_string(hooks.join("post-commit")).unwrap();
+    assert!(
+        ours.contains("post-commit.pre-comtai"),
+        "and must still be called:\n{ours}"
+    );
+
+    comtai_ok(&dir, &["hook", "uninstall"]);
+    let restored = std::fs::read_to_string(hooks.join("post-commit")).unwrap();
+    assert!(restored.contains("echo mine"), "uninstall puts it back");
     cleanup(&dir);
 }
 

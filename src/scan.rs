@@ -34,19 +34,76 @@ pub struct Hit {
     pub line: u32,
 }
 
+/// What a scan is willing to read.
+///
+/// The default is `Filter::default()`, and its most important property is that
+/// **prose is not source**. A `README.md` explaining this feature contains the
+/// literal text `TODO(comtai)`, and harvesting that turned a document *about*
+/// markers into a task. Code keeps markers; documents get skipped unless asked
+/// for by name.
+#[derive(Debug, Clone)]
+pub struct Filter {
+    /// The `.comtaiignore` patterns.
+    pub ignores: Vec<String>,
+    /// If non-empty, only paths matching one of these globs are read.
+    pub include: Vec<String>,
+    /// Paths never read.
+    pub exclude: Vec<String>,
+    /// Skip `.md`, `.org`, `.txt` and friends.
+    pub skip_docs: bool,
+    /// Read everything, including prose (`--all-files`).
+    pub all_files: bool,
+}
+
+impl Default for Filter {
+    fn default() -> Self {
+        Self {
+            ignores: Vec::new(),
+            include: Vec::new(),
+            exclude: Vec::new(),
+            skip_docs: true,
+            all_files: false,
+        }
+    }
+}
+
+impl Filter {
+    /// Builds a filter from `.comtai/config.toml` plus command-line overrides.
+    pub fn from_spec(spec: &crate::config::ScanSpec, ignores: Vec<String>) -> Self {
+        Self {
+            ignores,
+            include: spec.include.clone(),
+            exclude: spec.exclude.clone(),
+            skip_docs: spec.skip_docs,
+            all_files: false,
+        }
+    }
+
+    /// Whether this path is a document rather than code.
+    pub fn is_doc(rel: &str) -> bool {
+        const DOC_EXT: &[&str] = &[
+            "md", "markdown", "mdx", "org", "txt", "rst", "adoc", "asciidoc", "texi", "tex", "pod",
+            "rdoc",
+        ];
+        rel.rsplit_once('.')
+            .map(|(_, ext)| DOC_EXT.contains(&ext.to_ascii_lowercase().as_str()))
+            .unwrap_or(false)
+    }
+}
+
 /// Scans the working tree for markers.
 ///
-/// `patterns` is the `.comtaiignore` set. It is applied here, with [`wants`],
-/// before anything is opened: the caller used to collect every hit and throw
-/// the excluded ones away afterwards, which meant reading every file in
-/// `git ls-files` — including whatever a project keeps in the tree but out of
-/// the scan — to discard most of the answers (#3). Same hits, less reading.
-pub fn scan(repo: &Repo, patterns: &[String]) -> Result<Vec<Hit>> {
+/// Filtering happens here, before anything is opened: the caller used to collect
+/// every hit and throw the excluded ones away afterwards, which meant reading
+/// every file in `git ls-files` — including whatever a project keeps in the tree
+/// but out of the scan — to discard most of the answers (#3). Same hits, less
+/// reading.
+pub fn scan(repo: &Repo, filter: &Filter) -> Result<Vec<Hit>> {
     let files = list_files(repo)?;
     let mut hits = Vec::new();
 
     for rel in files {
-        if !wants(&rel, patterns) {
+        if !wants(&rel, filter) {
             continue;
         }
         let abs = repo.root.join(&rel);
@@ -208,10 +265,7 @@ pub fn load_ignores(root: &std::path::Path) -> Vec<String> {
 pub fn is_ignored(path: &str, patterns: &[String]) -> bool {
     patterns.iter().any(|p| match p.strip_suffix('*') {
         Some(prefix) => path.starts_with(prefix),
-        None => {
-            path == p
-                || path.starts_with(&format!("{}/", p.trim_end_matches('/')))
-        }
+        None => path == p || path.starts_with(&format!("{}/", p.trim_end_matches('/'))),
     })
 }
 
@@ -305,8 +359,89 @@ pub fn is_own_storage(path: &str) -> bool {
 /// the finished hits. They live here because the answer decides whether to open
 /// the file, and a filter that runs after the read is a filter that paid for
 /// the read (#3).
-fn wants(rel: &str, patterns: &[String]) -> bool {
-    !is_own_storage(rel) && !is_ignored(rel, patterns)
+fn wants(rel: &str, filter: &Filter) -> bool {
+    if is_own_storage(rel) || is_ignored(rel, &filter.ignores) {
+        return false;
+    }
+    if filter.all_files {
+        return !filter.exclude.iter().any(|p| glob_match(p, rel));
+    }
+    // An explicit include list is an answer to "what should be read", so it wins
+    // over the doc skip: if you named `docs/**`, you meant it.
+    if !filter.include.is_empty() {
+        return filter.include.iter().any(|p| glob_match(p, rel));
+    }
+    if filter.exclude.iter().any(|p| glob_match(p, rel)) {
+        return false;
+    }
+    !(filter.skip_docs && Filter::is_doc(rel))
+}
+
+/// Minimal glob matching for `include`/`exclude`: `*` inside a path segment,
+/// `**` across them, `?` for one character.
+///
+/// A pattern with no slash matches a file name alone, so `*.md` reads the way
+/// everybody writes it. Not a general-purpose implementation — no braces, no
+/// character classes — because a scan filter that needs those is a scan filter
+/// nobody will write correctly.
+pub fn glob_match(pattern: &str, path: &str) -> bool {
+    let path = path.trim_start_matches("./").replace('\\', "/");
+    let pattern = pattern.trim_start_matches("./");
+
+    if !pattern.contains('/') {
+        let name = path.rsplit('/').next().unwrap_or(&path);
+        return segment_match(pattern, name);
+    }
+
+    let pat_segments: Vec<&str> = pattern.split('/').collect();
+    let path_segments: Vec<&str> = path.split('/').collect();
+    segments_match(&pat_segments, &path_segments)
+}
+
+fn segments_match(pat: &[&str], path: &[&str]) -> bool {
+    let Some((first, rest)) = pat.split_first() else {
+        return path.is_empty();
+    };
+    if *first == "**" {
+        // `**` swallows any number of segments, including none.
+        return (0..=path.len()).any(|i| segments_match(rest, &path[i..]));
+    }
+    match path.split_first() {
+        Some((seg, tail)) => segment_match(first, seg) && segments_match(rest, tail),
+        None => false,
+    }
+}
+
+fn segment_match(pat: &str, seg: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let s: Vec<char> = seg.chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let (mut star, mut mark) = (None::<usize>, 0usize);
+    while si < s.len() {
+        match p.get(pi) {
+            Some('*') => {
+                star = Some(pi);
+                mark = si;
+                pi += 1;
+            }
+            Some(&c) if c == '?' || c == s[si] => {
+                pi += 1;
+                si += 1;
+            }
+            _ => match star {
+                Some(sp) => {
+                    pi = sp + 1;
+                    mark += 1;
+                    si = mark;
+                }
+                None => return false,
+            },
+        }
+    }
+    while p.get(pi) == Some(&'*') {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 #[cfg(test)]
@@ -430,11 +565,7 @@ mod tests {
             "; TODO(comtai): a",
             "% TODO(comtai): a",
         ] {
-            assert_eq!(
-                scan_text(line, "f").len(),
-                1,
-                "should have matched: {line}"
-            );
+            assert_eq!(scan_text(line, "f").len(), 1, "should have matched: {line}");
         }
     }
 
@@ -465,19 +596,83 @@ mod tests {
     /// here rather than on the hits a read has already produced (#3).
     #[test]
     fn excludes_own_storage_and_ignored_paths_before_reading() {
-        let patterns = vec!["vendor/".to_string(), "*.min.js".to_string()];
+        let filter = Filter {
+            ignores: vec!["vendor/".to_string(), "*.min.js".to_string()],
+            ..Filter::default()
+        };
 
-        assert!(wants("src/http.rs", &patterns));
+        assert!(wants("src/http.rs", &filter));
 
         // comtai's own metadata, which would otherwise harvest itself.
-        assert!(!wants(".comtai/tasks.json", &patterns));
-        assert!(!wants(".comtai/node_modules/x.js", &patterns));
+        assert!(!wants(".comtai/tasks.json", &filter));
+        assert!(!wants(".comtai/node_modules/x.js", &filter));
 
         // And `.comtaiignore` itself, because it documents the marker syntax and
         // the file that suppresses false positives must not be one.
-        assert!(!wants(".comtaiignore", &patterns));
+        assert!(!wants(".comtaiignore", &filter));
 
-        assert!(!wants("vendor/lib.js", &patterns));
+        assert!(!wants("vendor/lib.js", &filter));
+    }
+
+    #[test]
+    fn prose_is_not_source() {
+        // The bug this exists for: a document explaining `TODO(comtai)` was
+        // harvested as a task, because the marker was quoted in a write-up.
+        let filter = Filter::default();
+        assert!(!wants("docs/AUDIT.md", &filter));
+        assert!(!wants("notes/plan.org", &filter));
+        assert!(!wants("README.txt", &filter));
+        assert!(wants("src/http.rs", &filter));
+        assert!(wants("web/App.tsx", &filter), "code, not prose");
+
+        // ...but only by default: someone who wants docs scanned says so.
+        let all = Filter {
+            all_files: true,
+            ..Filter::default()
+        };
+        assert!(wants("docs/AUDIT.md", &all));
+    }
+
+    #[test]
+    fn an_include_list_beats_the_doc_skip() {
+        let filter = Filter {
+            include: vec!["docs/**".to_string()],
+            ..Filter::default()
+        };
+        assert!(
+            wants("docs/plan.md", &filter),
+            "named by include means read"
+        );
+        assert!(!wants("src/main.rs", &filter), "not named means not read");
+    }
+
+    #[test]
+    fn exclude_globs_use_segments_not_substrings() {
+        let filter = Filter {
+            exclude: vec!["**/generated/*.rs".to_string()],
+            ..Filter::default()
+        };
+        assert!(!wants("src/generated/api.rs", &filter));
+        assert!(wants("src/api.rs", &filter));
+    }
+
+    #[test]
+    fn globs_read_the_way_people_write_them() {
+        assert!(glob_match("*.md", "notes/todo.md"));
+        assert!(!glob_match("*.md", "notes/todo.org"));
+        assert!(glob_match("src/**", "src/a/b/c.rs"));
+        assert!(glob_match("src/*.rs", "src/main.rs"));
+        assert!(
+            !glob_match("src/*.rs", "src/deep/main.rs"),
+            "* stops at a slash"
+        );
+        assert!(glob_match("**/test_*.py", "a/b/test_x.py"));
+        assert!(glob_match("a/?/c.rs", "a/b/c.rs"));
+        assert!(
+            glob_match("./src/**", "src/main.rs"),
+            "a leading ./ is noise"
+        );
+        assert!(glob_match("**", "anything/at/all.rs"));
     }
 
     #[test]

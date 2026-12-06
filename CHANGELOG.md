@@ -8,6 +8,72 @@ versioned separately and changes on its own schedule.
 [kac]: https://keepachangelog.com/en/1.1.0/
 [semver]: https://semver.org/spec/v2.0.0.html
 
+## [0.2.0] — 2026-12-06
+
+Everything here came out of a month of the tool being used on real repositories,
+and every item is a finding rather than a feature request: the list did not
+travel, two of its automations never ran, and the sort it never had was the one
+thing standing between a 40-task list and a decision.
+
+### Added
+
+- **Tags, and an order of your own.** `--tag`/`-t` on `add`, `--tag`/`--untag` on
+  `edit`, `-t` to filter `ls`. What a tag *means* is declared in
+  `.comtai/config.toml`: `kind = "number"` compares `9` before `10`,
+  `kind = "ordered"` ranks values you list, `kind = "date"` reads `YYYY-MM-DD`.
+  Anything undeclared compares as text.
+- **`--sort`** with the built-in keys (`id`, `created`, `updated`, `due`, `state`,
+  `title`, `branch`, `file`, `actor`) plus `tag:<name>`, composable inline
+  (`--sort "state,tag:priority"`) or named in config and made the default with
+  `default-sort`. Siblings are sorted and children stay under their parent, so a
+  re-ordered tree never interleaves. Undated and untagged tasks sort last in both
+  directions.
+- **Deadlines** — `--due 2026-12-20`, `today`, `tomorrow` or `+3d`, shown as
+  `due 3d` and in red once late.
+- **A fourth state, `parked`**, for "not now, not never": hidden from the default
+  list, still in the file, reached with `--parked`, `comtai park` and
+  `comtai unpark`. Parking cascades down like `done`; unparking does not.
+- **`comtai hook`** installs a `post-commit` hook that runs `comtai sync` and
+  `comtai scan` after every commit. It never blocks a commit, never prints, is a
+  no-op when `comtai` is not on `PATH`, and moves any hook it displaces to
+  `post-commit.pre-comtai` and keeps calling it.
+- **`comtai sorts`** prints the sort keys, your named sorts and your tags — the
+  discoverability that an extensible ordering needs.
+- **`comtai ls --everywhere`** reads every repository under `roots` in
+  `config.toml` and prints them grouped: what is open, across all your projects,
+  without `cd`-ing into each.
+- **`comtai init` writes `.comtai/config.toml`**, fully commented, with the tag
+  kinds and a named sort spelled out as something to copy.
+
+### Changed
+
+- **The task list is shared by default.** It used to be excluded via
+  `.git/info/exclude`, which is a fine default for a personal list and a fatal one
+  for a list whose whole purpose is being seen by your agent and your other
+  machine: seven of eight real repositories had machine-local lists. `comtai
+  unshare` and `comtai init --local` are the opt-outs, and behaviour is unchanged
+  for anyone who already chose them. A tracked list is committed with the work it
+  describes, and a dirty one blocks `git switch` the way any tracked file does.
+- `comtai scan` **skips prose by default** (`.md`, `.org`, `.txt`, `.rst`, …). A
+  document that mentions `TODO(comtai)` is not a task, and harvesting one was a
+  real false positive. `--all-files` reads documents, and `[scan] include` /
+  `exclude` in config narrows or widens the set by glob.
+- **A duplicate title now warns** — on stderr, naming the existing id — instead of
+  being filed in silence. It still files, because the same words can be a
+  genuinely new task and comtai does not overrule you about your own list.
+- `comtai share` now reports `shared` from "nothing ignores this file" rather than
+  "git has already committed it", so the window between filing a task and
+  committing it no longer reports the list as unshared.
+- Format version 2: `tags`, `due` and the `parked` state. Additive, so version 1
+  files load unchanged, and the read that migrates one writes the result back.
+
+### Fixed
+
+- A read-only command that migrated a file could leave it re-migrating on every
+  invocation.
+- `comtai ls --everywhere` could not find a list because it looked one directory
+  too high.
+
 ## [0.1.0] — 2026-11-08
 
 First release. Everything below is new; the four defects under *Fixed* were found

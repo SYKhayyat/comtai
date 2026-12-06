@@ -29,10 +29,16 @@ fn fg(c: AnsiColor) -> Style {
     Style::new().fg_color(Some(Color::Ansi(c)))
 }
 
+/// Overdue work is the one thing in this column set that should catch the eye.
+fn due_style(late: bool) -> Style {
+    if late { fg(AnsiColor::Red) } else { dim() }
+}
+
 fn state_style(state: State) -> Style {
     match state {
         State::Todo => Style::new(),
         State::Doing => fg(AnsiColor::Yellow),
+        State::Parked => dim(),
         State::Done => fg(AnsiColor::Green),
     }
 }
@@ -75,6 +81,22 @@ pub fn ago(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
         s if s < 604_800 => format!("{}d", s / 86_400),
         s if s < 31_536_000 => format!("{}w", s / 604_800),
         _ => "1y+".to_string(),
+    }
+}
+
+/// A deadline, as the two words that matter: how far away, or how late.
+///
+/// Days rather than a date, because "the 20th" requires knowing what today is —
+/// which is exactly the arithmetic the reader should not be doing in a column.
+pub fn due_label(due: chrono::NaiveDate, now: DateTime<Utc>) -> (String, bool) {
+    let today = now.with_timezone(&Local).date_naive();
+    let days = (due - today).num_days();
+    match days {
+        d if d < 0 => (format!("late {}d", -d), true),
+        0 => ("due today".to_string(), true),
+        1 => ("due 1d".to_string(), true),
+        d if d <= 7 => (format!("due {d}d"), false),
+        _ => (format!("due {}", due.format("%b %-d")), false),
     }
 }
 
@@ -121,6 +143,9 @@ pub fn tasks(store: &Store, rows: &[Row<'_>], opts: &ListOpts) {
         body: String,
         branch: String,
         location: String,
+        tags: String,
+        due: String,
+        due_late: bool,
         actor: String,
         age: String,
         style: Style,
@@ -148,8 +173,23 @@ pub fn tasks(store: &Store, rows: &[Row<'_>], opts: &ListOpts) {
                 } else {
                     String::new()
                 },
-                location: t.location.as_ref().map(ToString::to_string).unwrap_or_default(),
-                actor: t.actor.as_ref().map(|a| format!("[{a}]")).unwrap_or_default(),
+                location: t
+                    .location
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
+                tags: if t.tags.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{}]", t.tags.join(" "))
+                },
+                due: t.due.map(|d| due_label(d, opts.now).0).unwrap_or_default(),
+                due_late: t.due.map(|d| due_label(d, opts.now).1).unwrap_or(false),
+                actor: t
+                    .actor
+                    .as_ref()
+                    .map(|a| format!("[{a}]"))
+                    .unwrap_or_default(),
                 age: ago(t.updated, opts.now),
                 // Context-only ancestors are dimmed so the eye goes straight to
                 // the rows that actually matched.
@@ -167,6 +207,8 @@ pub fn tasks(store: &Store, rows: &[Row<'_>], opts: &ListOpts) {
     let body_w = cells.iter().map(|c| width(&c.body)).max().unwrap_or(0);
     let branch_w = cells.iter().map(|c| width(&c.branch)).max().unwrap_or(0);
     let loc_w = cells.iter().map(|c| width(&c.location)).max().unwrap_or(0);
+    let tag_w = cells.iter().map(|c| width(&c.tags)).max().unwrap_or(0);
+    let due_w = cells.iter().map(|c| width(&c.due)).max().unwrap_or(0);
     let actor_w = cells.iter().map(|c| width(&c.actor)).max().unwrap_or(0);
 
     for cell in &cells {
@@ -186,8 +228,10 @@ pub fn tasks(store: &Store, rows: &[Row<'_>], opts: &ListOpts) {
         line.push_str(&paint(body_style, &body));
 
         for (text, w, style) in [
+            (&cell.tags, tag_w, fg(AnsiColor::Blue)),
             (&cell.branch, branch_w, dim()),
             (&cell.location, loc_w, fg(AnsiColor::Cyan)),
+            (&cell.due, due_w, due_style(cell.due_late)),
             (&cell.actor, actor_w, fg(AnsiColor::Magenta)),
         ] {
             if w == 0 {
@@ -219,12 +263,15 @@ pub fn changed(task: &Task) {
 }
 
 /// Footer summarising what's on screen and what isn't.
-pub fn summary(open: usize, doing: usize, hidden_done: usize) {
+pub fn summary(open: usize, doing: usize, hidden_done: usize, hidden_parked: usize) {
     let mut parts = Vec::new();
     if doing > 0 {
         parts.push(format!("{doing} in progress"));
     }
     parts.push(format!("{open} open"));
+    if hidden_parked > 0 {
+        parts.push(format!("{hidden_parked} parked (comtai ls --parked)"));
+    }
     if hidden_done > 0 {
         parts.push(format!("{hidden_done} done (comtai ls --done)"));
     }
@@ -240,7 +287,10 @@ pub fn empty(branch: Option<&str>, filtered: bool) {
     };
     if filtered {
         anstream::println!("  {}", paint(dim(), "Nothing matches that filter."));
-        anstream::println!("  {}", paint(dim(), "comtai ls --all    every branch, every state"));
+        anstream::println!(
+            "  {}",
+            paint(dim(), "comtai ls --all    every branch, every state")
+        );
         return;
     }
     anstream::println!("  Nothing {where_}.");
@@ -259,7 +309,9 @@ pub fn empty(branch: Option<&str>, filtered: bool) {
 
 /// Local-time timestamp for the journal view.
 pub fn stamp(ts: DateTime<Utc>) -> String {
-    ts.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string()
+    ts.with_timezone(&Local)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
 }
 
 #[cfg(test)]

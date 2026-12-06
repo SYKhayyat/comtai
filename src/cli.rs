@@ -67,6 +67,12 @@ pub enum Command {
     /// Mark tasks in progress
     Start(IdsArgs),
 
+    /// Put tasks away for later: hidden from the default list, still in the file
+    Park(IdsArgs),
+
+    /// Bring parked tasks back to todo
+    Unpark(IdsArgs),
+
     /// Move tasks back to todo
     Reopen(IdsArgs),
 
@@ -96,14 +102,20 @@ pub enum Command {
     /// Print where the task list is stored
     Path,
 
+    /// Show the built-in sort keys, your config's sorts, and your tags
+    Sorts,
+
     /// Commit the task list with the repo, so it survives a clone
     Share,
 
     /// Go back to a local-only task list that is never committed
     Unshare,
 
-    /// Create .comtai/ with sample hooks and a README
-    Init,
+    /// Create .comtai/ with a config template, sample hooks and a README
+    Init(InitArgs),
+
+    /// Install, remove or report the post-commit hook
+    Hook(HookArgs),
 
     /// Serve the task list to an agent over MCP (stdio)
     Mcp,
@@ -134,6 +146,15 @@ pub struct AddArgs {
     /// Create it already in progress
     #[arg(long)]
     pub start: bool,
+
+    /// Label it. Repeatable, and `a,b` is split — a tag that looks like
+    /// `priority:p1` gets its value compared once config.toml declares its kind.
+    #[arg(long = "tag", short = 't', value_name = "TAG")]
+    pub tag: Vec<String>,
+
+    /// Deadline, as `2026-12-20`, `today`, `tomorrow` or `+3d`.
+    #[arg(long, value_name = "DATE")]
+    pub due: Option<String>,
 }
 
 #[derive(Debug, Args, Clone, Default)]
@@ -157,6 +178,27 @@ pub struct ListArgs {
     /// Only tasks pinned to a branch that no longer exists
     #[arg(long, conflicts_with_all = ["all", "branch"])]
     pub orphaned: bool,
+
+    /// Order the list. A key (`state`, `due`, `created`, `tag:priority`, …), a
+    /// comma-separated list of keys, or the name of a sort from config.toml.
+    #[arg(long, value_name = "SORT")]
+    pub sort: Option<String>,
+
+    /// Reverse the sort, or flip a configured sort that is itself reversed.
+    #[arg(long, short = 'r')]
+    pub reverse: bool,
+
+    /// Only tasks carrying this tag. Repeat for several, or pass `a,b`.
+    #[arg(long = "tag", short = 't', value_name = "TAG")]
+    pub tag: Vec<String>,
+
+    /// Include parked tasks (they are hidden by default, like done ones)
+    #[arg(long)]
+    pub parked: bool,
+
+    /// Every repository under `roots` in config.toml, in one list
+    #[arg(long)]
+    pub everywhere: bool,
 }
 
 #[derive(Debug, Args)]
@@ -203,6 +245,50 @@ pub struct EditArgs {
 
     #[arg(long, short, value_parser = parse_state)]
     pub state: Option<State>,
+
+    /// Replace the tag set. Repeatable, and `a,b` is split.
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tag: Vec<String>,
+
+    /// Remove tags, leaving the rest alone. Repeatable, and `a,b` is split.
+    #[arg(long = "untag", value_name = "TAG")]
+    pub untag: Vec<String>,
+
+    /// Set the deadline (`2026-12-20`, `today`, `+3d`)
+    #[arg(long, value_name = "DATE", conflicts_with = "clear_due")]
+    pub due: Option<String>,
+
+    /// Remove the deadline
+    #[arg(long)]
+    pub clear_due: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Keep the task list local to this clone instead of committing it
+    #[arg(long)]
+    pub local: bool,
+
+    /// Do not install the post-commit hook
+    #[arg(long)]
+    pub no_hook: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct HookArgs {
+    /// What to do with the hook (default: show its status)
+    #[arg(value_enum)]
+    pub action: Option<HookAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum HookAction {
+    /// Install it, preserving any hook that was already there
+    Install,
+    /// Remove it, and put back what it replaced
+    Uninstall,
+    /// Report whether it is installed and what it runs
+    Status,
 }
 
 #[derive(Debug, Args)]
@@ -254,6 +340,19 @@ pub struct ScanArgs {
     /// Report what would change without writing anything
     #[arg(long, short = 'n')]
     pub dry_run: bool,
+
+    /// Read documents too. By default prose is skipped, because a page that
+    /// mentions a marker is not a task.
+    #[arg(long)]
+    pub all_files: bool,
+
+    /// Only read paths matching this glob. Repeatable.
+    #[arg(long, value_name = "GLOB")]
+    pub include: Vec<String>,
+
+    /// Never read paths matching this glob. Repeatable.
+    #[arg(long, value_name = "GLOB")]
+    pub exclude: Vec<String>,
 }
 
 #[derive(Debug, Args)]
