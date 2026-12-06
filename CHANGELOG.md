@@ -69,6 +69,11 @@ thing standing between a 40-task list and a decision.
 
 ### Fixed
 
+- `comtai scan` no longer harvests a marker that is only *mentioned*. A marker in
+  a Rust raw string (`r#"…"#`) is now recognised as code, and a mid-sentence
+  mention in a comment needs the documented colon (`TODO(comtai): …`). Found the
+  hard way: the hook script documented inside a raw string was filed as a task by
+  the scanner one minute after that hook was installed.
 - A read-only command that migrated a file could leave it re-migrating on every
   invocation.
 - `comtai ls --everywhere` could not find a list because it looked one directory

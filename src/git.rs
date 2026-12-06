@@ -452,8 +452,8 @@ pub const HOOK_BACKUP: &str = "post-commit.pre-comtai";
 const HOOK_SCRIPT: &str = r#"#!/bin/sh
 # comtai: keep the task list current after every commit
 #
-# Closes tasks named in the commit message (`closes comtai#12`) and files any
-# TODO(comtai) markers. Silent, never blocks the commit, and does nothing at all
+# Closes tasks named in the commit message (`closes comtai#12`) and harvests the
+# markers in the source. Silent, never blocks the commit, and does nothing at all
 # if comtai is not installed. Remove with `comtai hook uninstall`.
 
 here=$(dirname "$0")

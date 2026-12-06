@@ -140,7 +140,29 @@ pub fn scan(repo: &Repo, filter: &Filter) -> Result<Vec<Hit>> {
 /// without a repo on disk.
 pub fn scan_text(text: &str, file: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
+    // Rust raw strings are invisible to the quote-counting heuristic below: it
+    // sees an even number of `"` on a line inside `r#"…"#` and concludes the
+    // line is code. This is not hypothetical — a hook script documented inside a
+    // raw string was harvested as a task by the scanner that shipped with it.
+    let rust = file.ends_with(".rs");
+    let mut raw: Option<usize> = None;
+
     for (idx, line) in text.lines().enumerate() {
+        if rust {
+            let was_inside = raw.is_some();
+            raw = raw_string_state(line, raw);
+            if was_inside {
+                // Still inside a literal: nothing on this line is a comment.
+                continue;
+            }
+            if let Some(marker_at) = line
+                .find("TODO(comtai)")
+                .or_else(|| line.find("FIXME(comtai)"))
+                && marker_in_raw_string(line, marker_at)
+            {
+                continue;
+            }
+        }
         let Some(body) = find_marker(line) else {
             continue;
         };
@@ -156,6 +178,102 @@ pub fn scan_text(text: &str, file: &str) -> Vec<Hit> {
         });
     }
     hits
+}
+
+/// Tracks Rust raw-string literals across lines.
+///
+/// Returns the number of `#` in the delimiter still open at the end of `line`,
+/// or `None` when the line ends outside a literal. Handles the common shapes:
+/// `r#"…"#`, `r"…"`, and a literal that opens and closes on one line.
+fn raw_string_state(line: &str, open: Option<usize>) -> Option<usize> {
+    match open {
+        Some(hashes) => {
+            let close = format!("\"{}", "#".repeat(hashes));
+            if line.contains(&close) {
+                None
+            } else {
+                Some(hashes)
+            }
+        }
+        None => {
+            let bytes = line.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'r' {
+                    let mut j = i + 1;
+                    let mut hashes = 0;
+                    while j < bytes.len() && bytes[j] == b'#' {
+                        hashes += 1;
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        let close = format!("\"{}", "#".repeat(hashes));
+                        let rest = &line[j + 1..];
+                        if !rest.contains(&close) {
+                            return Some(hashes);
+                        }
+                        // Closed on this line: keep looking for another.
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            None
+        }
+    }
+}
+
+/// Whether byte offset `at` of `line` falls inside a raw-string literal.
+///
+/// Walks the literals on the line rather than searching for an opener: a line
+/// that closes one literal and then holds a real comment must still be scanned,
+/// and "is there an `r#\"` somewhere to my left" cannot tell the two apart.
+fn marker_in_raw_string(line: &str, at: usize) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'r' {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut hashes = 0;
+        while j < bytes.len() && bytes[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b'"' {
+            // `r` is just a letter here (or a byte/char prefix), and a plain
+            // `r"…"` has zero hashes and is still a literal.
+            if j < bytes.len() && bytes[j] == b'"' {
+                // unreachable guard; kept explicit for the reader
+            } else {
+                i += 1;
+                continue;
+            }
+        }
+        let body_start = j + 1;
+        let close = format!("\"{}", "#".repeat(hashes));
+        let body = &line[body_start..];
+        match body.find(&close) {
+            Some(off) => {
+                let body_end = body_start + off;
+                if at >= body_start && at < body_end {
+                    return true;
+                }
+                i = body_end + close.len();
+            }
+            // Never closed on this line: the literal runs past the marker.
+            None => {
+                if at >= body_start {
+                    return true;
+                }
+                return false;
+            }
+        }
+    }
+    false
 }
 
 /// Comment openers we recognise, longest-first where they share a suffix.
@@ -231,6 +349,15 @@ fn find_marker(line: &str) -> Option<&str> {
             continue;
         }
         let rest = &line[at + marker.len()..];
+        let after_colon = rest.strip_prefix(':').is_some();
+        // Two shapes qualify: the marker opens the comment (`// TODO(comtai) …`
+        // under whatever comment style), or it is spelled with the colon the
+        // documentation uses (`… flow: TODO(comtai): fix`). A mid-sentence
+        // mention without the colon is prose *about* markers — a sentence in a
+        // comment that contained the word filed a task of its own.
+        if !after_colon && !marker_opens_the_comment(&line[..at]) {
+            continue;
+        }
         // Require a separator so `TODO(comtai)x` isn't treated as a marker.
         let rest = rest.strip_prefix(':').unwrap_or(rest);
         if rest.is_empty() || rest.starts_with([' ', '\t']) {
@@ -238,6 +365,28 @@ fn find_marker(line: &str) -> Option<&str> {
         }
     }
     None
+}
+
+/// Whether the marker is the first thing said in the comment.
+///
+/// The difference between a marker and prose *about* markers: `// TODO(comtai):
+/// retry on 429` files a task, while `# talks about a TODO(comtai) marker is not
+/// itself a task` is a sentence in a comment that happens to contain the word —
+/// and the second one filed a task of its own, because it was indistinguishable
+/// from the first.
+///
+/// So the text between the comment opener and the marker must be blank. That
+/// covers every comment style already recognised (`//`, `#`, `/* */`,
+/// continuation `*`, `<!-- -->`, `{# #}`) without asking anybody to learn a
+/// convention.
+fn marker_opens_the_comment(prefix: &str) -> bool {
+    let trimmed = prefix.trim_start();
+    for opener in COMMENT_OPENERS {
+        if let Some(rest) = trimmed.strip_prefix(opener) {
+            return rest.trim().is_empty();
+        }
+    }
+    false
 }
 
 /// Patterns from a repo-root `.comtaiignore`, listing paths the scanner skips.
@@ -530,6 +679,23 @@ mod tests {
     }
 
     #[test]
+    fn a_sentence_about_markers_is_not_a_marker() {
+        // The real false positive: this sentence filed itself as a task because
+        // the word appeared in a comment. A marker mid-sentence needs the colon,
+        // which is what the documentation has always said.
+        let prose = "# talks about a TODO(comtai) marker is not itself a task.\n";
+        assert!(scan_text(prose, "src/config.rs").is_empty());
+
+        // At the start of the comment, the colon is optional.
+        assert_eq!(scan_text("# TODO(comtai) retry on 429\n", "a.py").len(), 1);
+        // Mid-comment with the colon, it still counts.
+        assert_eq!(
+            scan_text("// the auth flow: TODO(comtai): fix the retry\n", "a.rs").len(),
+            1
+        );
+    }
+
+    #[test]
     fn a_comment_containing_a_quoted_phrase_still_scans() {
         // Balanced quotes before the marker must not disqualify a real comment.
         let hits = scan_text("// the \"auth\" flow: TODO(comtai): fix the retry", "a.rs");
@@ -544,6 +710,44 @@ mod tests {
         let hits = scan_text(src, "a.rs");
         assert_eq!(hits.len(), 2, "scan_text reports raw hits");
         assert_eq!(hits[0].key, hits[1].key, "and they share an identity");
+    }
+
+    #[test]
+    fn a_marker_inside_a_rust_raw_string_is_not_a_task() {
+        // Found by dogfooding: the hook script is documented inside a raw string
+        // in git.rs, and the scanner — one minute after that hook was installed —
+        // filed "markers. Silent, never blocks the commit…" as a task of its own.
+        let opener = "r#\"";
+        let closer = "\"#";
+
+        let multi = format!("const S: &str = {opener}\n# files any TODO(comtai) markers\n{closer};\n");
+        assert!(
+            scan_text(&multi, "src/hook.rs").is_empty(),
+            "a raw string is code, not a comment"
+        );
+
+        let one_line = format!("let s = {opener}TODO(comtai): not a comment{closer};\n");
+        assert!(
+            scan_text(&one_line, "src/hook.rs").is_empty(),
+            "and a literal that opens and closes on one line is no different"
+        );
+
+        let bare = "let s = r\"TODO(comtai): not a comment\";\n";
+        assert!(scan_text(bare, "src/hook.rs").is_empty(), "r\"…\" too");
+
+        // A real comment after a closed literal on the same line still counts.
+        let after = format!("let s = {opener}x{closer}; // TODO(comtai): real work\n");
+        let hits = scan_text(&after, "src/hook.rs");
+        assert_eq!(hits.len(), 1, "the marker after the literal is a comment");
+        assert_eq!(hits[0].title, "real work");
+
+        // The raw-string tracking is Rust-only; other languages fall through to
+        // the quote heuristic, which is what it has always been.
+        let other = format!("const s = {opener}// TODO(comtai): js string{closer};\n");
+        assert!(
+            scan_text(&other, "web/app.js").is_empty(),
+            "the older string guard already covers this, and still does"
+        );
     }
 
     #[test]
