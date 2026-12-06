@@ -6,31 +6,41 @@
 //! `#[serde(default)]` so older files still load, and nothing may assume the
 //! data was written by us. A human or an agent may have hand-edited it.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
 /// Where a task sits in its lifecycle.
 ///
-/// Deliberately three states. Every extra state is a decision the user has to
-/// make on every task forever, and "blocked" is usually better expressed as a
-/// subtask that isn't done yet.
+/// Four states, and the fourth earns its place: a long-horizon item that is
+/// neither being worked on nor abandoned still has to leave the daily view, or
+/// the list stops being about today. `parked` is that state — hidden by
+/// default, kept in the file, resumed with `comtai unpark`.
+///
+/// Anything finer ("blocked", "review") is a decision the user has to make on
+/// every task forever, and "blocked" is usually better expressed as a subtask
+/// that isn't done yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
     #[default]
     Todo,
     Doing,
+    Parked,
     Done,
 }
 
 impl State {
+    /// Every state, in lifecycle order. For help text and `--json` consumers.
+    pub const ALL: [State; 4] = [State::Todo, State::Doing, State::Parked, State::Done];
+
     /// The glyph shown in list output. Three columns wide once padded.
     pub fn glyph(self) -> &'static str {
         match self {
             State::Todo => "○",
             State::Doing => "●",
+            State::Parked => "◌",
             State::Done => "✓",
         }
     }
@@ -41,7 +51,8 @@ impl State {
         match self {
             State::Doing => 0,
             State::Todo => 1,
-            State::Done => 2,
+            State::Parked => 2,
+            State::Done => 3,
         }
     }
 
@@ -49,8 +60,17 @@ impl State {
         match self {
             State::Todo => "todo",
             State::Doing => "doing",
+            State::Parked => "parked",
             State::Done => "done",
         }
+    }
+
+    /// Whether this state is hidden from the default list.
+    ///
+    /// Parked and done both are, for the same reason: the default view answers
+    /// "what am I doing now", and neither of these is that.
+    pub fn is_hidden_by_default(self) -> bool {
+        matches!(self, State::Parked | State::Done)
     }
 }
 
@@ -69,9 +89,12 @@ impl FromStr for State {
         match s.trim().to_ascii_lowercase().as_str() {
             "todo" | "t" | "open" | "notstarted" | "not-started" => Ok(State::Todo),
             "doing" | "d" | "wip" | "started" | "inprogress" | "in-progress" => Ok(State::Doing),
+            "parked" | "park" | "p" | "someday" | "later" | "shelved" | "icebox" => {
+                Ok(State::Parked)
+            }
             "done" | "x" | "closed" | "finished" | "complete" => Ok(State::Done),
             other => Err(format!(
-                "unknown state {other:?} (expected one of: todo, doing, done)"
+                "unknown state {other:?} (expected one of: todo, doing, parked, done)"
             )),
         }
     }
@@ -187,6 +210,20 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
 
+    /// Free-form labels, `priority:p1` style syllables included.
+    ///
+    /// Deliberately unvalidated here: `.comtai/config.toml` gives a tag a *kind*
+    /// (`number`, `ordered`, `text`) that changes how it sorts, and a tag never
+    /// mentioned there is still a perfectly good tag. Sorting is the only thing
+    /// that cares, so the knowledge lives in the sort, not in the write path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+
+    /// Deadline, date only. Sorted with undated tasks last, which is the only
+    /// sane place for "no deadline" in a queue ordered by deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<NaiveDate>,
+
     #[serde(default)]
     pub origin: Origin,
 
@@ -196,6 +233,69 @@ pub struct Task {
 
     pub created: DateTime<Utc>,
     pub updated: DateTime<Utc>,
+}
+
+/// A title reduced to what two people would call "the same thing".
+///
+/// Case, punctuation and spacing are all noise here: `Fix:  the  RETRY loop`,
+/// `fix the retry loop` and `FIX THE RETRY LOOP` are the same task twice.
+/// Deliberately crude — no stemming, no edit distance — because an over-eager
+/// duplicate warning trains you to ignore the warning.
+pub fn normalize_title(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut space = false;
+    for ch in title.chars() {
+        if ch.is_alphanumeric() {
+            if space && !out.is_empty() {
+                out.push(' ');
+            }
+            space = false;
+            out.extend(ch.to_lowercase());
+        } else {
+            space = true;
+        }
+    }
+    out
+}
+
+/// Parses a `--due` value.
+///
+/// Accepts an ISO date, the two words you actually type, and offsets from today
+/// (`+3d`, `+2w`, `+1m`). An offset is relative to *today* in local time, which
+/// is the only reading of "tomorrow" that matches what the user has in mind.
+pub fn parse_due(spec: &str, now: DateTime<Utc>) -> Result<NaiveDate, String> {
+    let s = spec.trim().to_ascii_lowercase();
+    let today = now.with_timezone(&chrono::Local).date_naive();
+    match s.as_str() {
+        "today" | "now" => return Ok(today),
+        "tomorrow" | "tmr" => return Ok(today + chrono::Days::new(1)),
+        "yesterday" => return Ok(today - chrono::Days::new(1)),
+        _ => {}
+    }
+
+    if let Some(rest) = s.strip_prefix('+').or_else(|| s.strip_prefix("in ")) {
+        let rest = rest.trim();
+        let (num, unit) = rest.split_at(rest.len().saturating_sub(1));
+        let n: u64 = num
+            .trim()
+            .parse()
+            .map_err(|_| format!("cannot read {spec:?} as a date (try 2026-12-20 or +3d)"))?;
+        let days = match unit {
+            "d" => n,
+            "w" => n * 7,
+            "m" => n * 30,
+            "y" => n * 365,
+            other => {
+                return Err(format!(
+                    "unknown unit {other:?} in {spec:?} (use d, w, m or y — as in +3d)"
+                ));
+            }
+        };
+        return Ok(today + chrono::Days::new(days));
+    }
+
+    NaiveDate::parse_from_str(&s, "%Y-%m-%d")
+        .map_err(|_| format!("cannot read {spec:?} as a date (try 2026-12-20, today, or +3d)"))
 }
 
 impl Task {
@@ -209,6 +309,8 @@ impl Task {
             branch: None,
             location: None,
             actor: None,
+            tags: Vec::new(),
+            due: None,
             origin: Origin::Manual,
             closed_by: None,
             created: now,
@@ -218,6 +320,30 @@ impl Task {
 
     pub fn is_done(&self) -> bool {
         self.state == State::Done
+    }
+
+    /// Whether this task carries `tag`, case-insensitively.
+    pub fn has_tag(&self, tag: &str) -> bool {
+        self.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
+    }
+
+    /// Replaces the tag set, trimming, dropping blanks and exact duplicates
+    /// while keeping the order the user typed.
+    pub fn set_tags<I, S>(&mut self, tags: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut out: Vec<String> = Vec::new();
+        for raw in tags {
+            for part in raw.as_ref().split(',') {
+                let t = part.trim().trim_start_matches('#').to_string();
+                if !t.is_empty() && !out.iter().any(|e| e.eq_ignore_ascii_case(&t)) {
+                    out.push(t);
+                }
+            }
+        }
+        self.tags = out;
     }
 
     /// The scan marker key, if this task is owned by a source comment.
@@ -274,6 +400,12 @@ mod tests {
     #[test]
     fn state_rejects_nonsense_with_a_useful_message() {
         let err = "eventually".parse::<State>().unwrap_err();
-        assert!(err.contains("todo, doing, done"), "unhelpful error: {err}");
+        assert!(
+            err.contains("todo, doing, parked, done"),
+            "unhelpful error: {err}"
+        );
+        // The new state must be spelled out too, or a user guessing at
+        // "someday" is told only what they did not type.
+        assert!("someday".parse::<State>().is_ok());
     }
 }

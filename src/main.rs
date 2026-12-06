@@ -1,6 +1,7 @@
 //! comtai — branch-scoped tasks that live in your repo.
 
 mod cli;
+mod config;
 mod git;
 mod hooks;
 mod journal;
@@ -8,6 +9,7 @@ mod lock;
 mod mcp;
 mod render;
 mod scan;
+mod sort;
 mod store;
 mod task;
 
@@ -38,6 +40,9 @@ struct Ctx {
     actor: Option<String>,
     json: bool,
     now: DateTime<Utc>,
+    /// `.comtai/config.toml`, or its defaults. Never `Option`: every handler
+    /// would then carry an `unwrap_or_default` and one of them would forget.
+    config: config::Config,
 }
 
 impl Ctx {
@@ -75,11 +80,13 @@ impl Ctx {
 /// copy and deliberately never save, so they read.
 fn access_for(args: &Cli) -> Access {
     match &args.command {
-        None | Some(Command::List(_) | Command::Find(_) | Command::Log(_) | Command::Path) => {
-            Access::Read
-        }
+        None
+        | Some(
+            Command::List(_) | Command::Find(_) | Command::Log(_) | Command::Path | Command::Sorts,
+        ) => Access::Read,
         Some(Command::Scan(a)) if a.dry_run => Access::Read,
         Some(Command::Sync(a)) if a.dry_run => Access::Read,
+        Some(Command::Hook(_)) => Access::Read,
         _ => Access::Write,
     }
 }
@@ -113,11 +120,17 @@ fn run() -> Result<()> {
         store.save()?;
     }
 
+    let (config, config_warning) = config::Config::load(store.dir());
+    for warning in config_warning.iter() {
+        render::note(warning);
+    }
+
     let mut ctx = Ctx {
         store,
         actor: args.actor.clone(),
         json: args.json,
         now: Utc::now(),
+        config,
     };
 
     match args.command {
@@ -127,6 +140,8 @@ fn run() -> Result<()> {
         Some(Command::Find(a)) => cmd_find(&mut ctx, a),
         Some(Command::Done(a)) => cmd_set_state(&mut ctx, a.ids, State::Done),
         Some(Command::Start(a)) => cmd_set_state(&mut ctx, a.ids, State::Doing),
+        Some(Command::Park(a)) => cmd_set_state(&mut ctx, a.ids, State::Parked),
+        Some(Command::Unpark(a)) => cmd_set_state(&mut ctx, a.ids, State::Todo),
         Some(Command::Reopen(a)) => cmd_set_state(&mut ctx, a.ids, State::Todo),
         Some(Command::Rm(a)) => cmd_rm(&mut ctx, a),
         Some(Command::Edit(a)) => cmd_edit(&mut ctx, a),
@@ -136,9 +151,11 @@ fn run() -> Result<()> {
         Some(Command::Sync(a)) => cmd_sync(&mut ctx, a),
         Some(Command::Log(a)) => cmd_log(&mut ctx, a),
         Some(Command::Path) => cmd_path(&ctx),
+        Some(Command::Sorts) => cmd_sorts(&ctx),
         Some(Command::Share) => cmd_share(&mut ctx),
         Some(Command::Unshare) => cmd_unshare(&mut ctx),
-        Some(Command::Init) => cmd_init(&ctx),
+        Some(Command::Init(a)) => cmd_init(&mut ctx, a),
+        Some(Command::Hook(a)) => cmd_hook(&ctx, a),
         Some(Command::Mcp) => unreachable!("handled above"),
     }
 }
@@ -161,9 +178,30 @@ fn start_of_today(now: DateTime<Utc>) -> DateTime<Utc> {
         .unwrap_or(now - chrono::Duration::hours(24))
 }
 
+/// Does task `t` carry `want`?
+///
+/// `--tag priority` matches any value of that tag; `--tag priority:p1` matches
+/// only that value. Both spellings are things people type, and refusing one of
+/// them would mean remembering which.
+fn tag_matches(t: &Task, want: &str) -> bool {
+    let want = want.trim().trim_start_matches('#');
+    t.tags.iter().any(|have| {
+        if want.contains(':') {
+            have.eq_ignore_ascii_case(want)
+        } else {
+            have.split_once(':')
+                .map(|(name, _)| name.eq_ignore_ascii_case(want))
+                .unwrap_or_else(|| have.eq_ignore_ascii_case(want))
+        }
+    })
+}
+
 fn cmd_list(ctx: &mut Ctx, args: cli::ListArgs) -> Result<()> {
     if args.orphaned {
         return cmd_list_orphaned(ctx, &args);
+    }
+    if args.everywhere {
+        return cmd_list_everywhere(ctx, &args);
     }
 
     let branch = args
@@ -172,17 +210,50 @@ fn cmd_list(ctx: &mut Ctx, args: cli::ListArgs) -> Result<()> {
         .or_else(|| ctx.store.scope.branch().map(str::to_owned));
     let today = start_of_today(ctx.now);
 
-    let in_scope = |t: &Task| args.all || Store::in_scope(t, branch.as_deref());
+    let wanted: Vec<String> = args
+        .tag
+        .iter()
+        .flat_map(|t| t.split(','))
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
 
-    // Done tasks stay visible for the rest of the day you closed them — you get
-    // to see what you finished — then drop out so the list stays short.
-    let state_ok = |t: &Task| match args.state {
-        Some(s) => t.state == s,
-        None if args.done => true,
-        None => !t.is_done() || t.updated >= today,
+    let in_scope = |t: &Task| args.all || Store::in_scope(t, branch.as_deref());
+    let tag_ok = |t: &Task| wanted.iter().all(|w| tag_matches(t, w));
+
+    // What the default view shows, and why:
+    //
+    // * todo and doing are the answer to "what am I doing";
+    // * done stays for the rest of the day you closed it — you get to see what
+    //   you finished — then drops out so the list stays short;
+    // * parked never appears unless asked for, which is the entire contract of
+    //   parking something.
+    let state_ok = |t: &Task| {
+        if let Some(s) = args.state {
+            return t.state == s;
+        }
+        match t.state {
+            State::Todo | State::Doing => true,
+            State::Parked => args.parked,
+            State::Done => args.done || t.updated >= today,
+        }
     };
 
-    let rows = ctx.store.tree(|t| in_scope(t) && state_ok(t));
+    let mut rows = ctx.store.tree(|t| in_scope(t) && state_ok(t) && tag_ok(t));
+
+    // Ordering: --sort wins, else the config default, else the file order. A
+    // configured default is the whole point of having a config file, so it beats
+    // "whatever order the json happens to be in".
+    let sort = match args.sort.as_deref() {
+        Some(spec) => Some(sort::resolve(spec, &ctx.config, args.reverse)?),
+        None => match sort::default_for(&ctx.config) {
+            Some(res) => Some(res?),
+            None => None,
+        },
+    };
+    if let Some(sort) = &sort {
+        rows = sort::sort_rows(rows, sort, &ctx.config);
+    }
 
     if ctx.json {
         let payload: Vec<serde_json::Value> = rows
@@ -201,7 +272,10 @@ fn cmd_list(ctx: &mut Ctx, args: cli::ListArgs) -> Result<()> {
     }
 
     if rows.is_empty() {
-        render::empty(branch.as_deref(), args.state.is_some());
+        render::empty(
+            branch.as_deref(),
+            args.state.is_some() || !wanted.is_empty(),
+        );
         return Ok(());
     }
 
@@ -221,9 +295,139 @@ fn cmd_list(ctx: &mut Ctx, args: cli::ListArgs) -> Result<()> {
         .store
         .tasks()
         .iter()
-        .filter(|t| in_scope(t) && t.is_done() && !state_ok(t))
+        .filter(|t| in_scope(t) && tag_ok(t) && t.is_done() && !state_ok(t))
         .count();
-    render::summary(open, doing, hidden_done);
+    let hidden_parked = ctx
+        .store
+        .tasks()
+        .iter()
+        .filter(|t| in_scope(t) && tag_ok(t) && t.state == State::Parked && !state_ok(t))
+        .count();
+    render::summary(open, doing, hidden_done, hidden_parked);
+    if let Some(name) = sort.as_ref().and_then(|s| s.name.as_deref()) {
+        anstream::println!("{}", render::dimmed(&format!("  sorted by {name}")));
+    }
+    Ok(())
+}
+
+/// One list across every repository under `roots` in config.toml.
+///
+/// A rollup, not a merge: each repository keeps its own ids and its own file, and
+/// this only reads them. Loading is deliberately forgiving — a repo in the middle
+/// of a merge, or one whose list a future comtai wrote, is skipped with a note
+/// rather than aborting the whole answer.
+fn cmd_list_everywhere(ctx: &mut Ctx, args: &cli::ListArgs) -> Result<()> {
+    use std::collections::BTreeMap;
+
+    let today = start_of_today(ctx.now);
+    let mut roots: Vec<std::path::PathBuf> = ctx
+        .config
+        .roots
+        .iter()
+        .map(|r| config::expand_home(r))
+        .filter(|p| p.is_dir())
+        .collect();
+    if roots.is_empty() {
+        // No config: fall back to the parent of the repo you are standing in,
+        // which is where sibling projects usually live.
+        roots.push(
+            ctx.store
+                .scope
+                .repo()
+                .and_then(|r| r.root.parent().map(std::path::Path::to_path_buf))
+                .unwrap_or(std::env::current_dir()?),
+        );
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Lite {
+        #[serde(default)]
+        tasks: Vec<Task>,
+    }
+
+    let wanted: Vec<String> = args
+        .tag
+        .iter()
+        .flat_map(|t| t.split(','))
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut found: BTreeMap<String, Vec<Task>> = BTreeMap::new();
+    for root in &roots {
+        for dir in git::find_task_dirs(root, 4) {
+            // `find_task_dirs` answers with the repository root; the list lives
+            // one directory further in.
+            let path = dir.join(".comtai").join("tasks.json");
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(data) = serde_json::from_str::<Lite>(&raw) else {
+                render::note(&format!("skipping {} (not readable)", path.display()));
+                continue;
+            };
+            let open: Vec<Task> = data
+                .tasks
+                .into_iter()
+                .filter(|t| match args.state {
+                    Some(s) => t.state == s,
+                    None => match t.state {
+                        State::Todo | State::Doing => true,
+                        State::Parked => args.parked,
+                        State::Done => args.done || t.updated >= today,
+                    },
+                })
+                .filter(|t| wanted.iter().all(|w| tag_matches(t, w)))
+                .collect();
+            if !open.is_empty() {
+                found.insert(dir.display().to_string(), open);
+            }
+        }
+    }
+
+    if ctx.json {
+        let mut map = serde_json::Map::new();
+        for (repo, tasks) in &found {
+            map.insert(repo.clone(), serde_json::json!(tasks));
+        }
+        ctx.out_json(&serde_json::Value::Object(map));
+        return Ok(());
+    }
+
+    if found.is_empty() {
+        anstream::println!("  Nothing open in the repositories under:");
+        for r in &roots {
+            anstream::println!("    {}", r.display());
+        }
+        anstream::println!(
+            "  {}",
+            render::dimmed("set `roots = [\"~/projects\"]` in .comtai/config.toml to widen this")
+        );
+        return Ok(());
+    }
+
+    let total: usize = found.values().map(Vec::len).sum();
+    for (repo, tasks) in &found {
+        anstream::println!();
+        anstream::println!("  {}", render::dimmed(repo));
+        for t in tasks {
+            let mut line = format!("  {} #{} {}", t.state.glyph(), t.id, t.title);
+            if !t.tags.is_empty() {
+                line.push_str(&format!("  [{}]", t.tags.join(" ")));
+            }
+            line.push_str(&format!("  {}", render::ago(t.updated, ctx.now)));
+            anstream::println!("{line}");
+        }
+    }
+    anstream::println!();
+    anstream::println!(
+        "{}",
+        render::dimmed(&format!(
+            "  {total} open across {} repositor{}",
+            found.len(),
+            if found.len() == 1 { "y" } else { "ies" }
+        ))
+    );
     Ok(())
 }
 
@@ -360,6 +564,24 @@ fn cmd_add(ctx: &mut Ctx, args: cli::AddArgs) -> Result<()> {
         .transpose()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
+    let due = args
+        .due
+        .as_deref()
+        .map(|d| task::parse_due(d, ctx.now))
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    // Warn, never refuse. The same words can be a genuinely new task ("add
+    // tests" for a second module), and a list that argues with you about your
+    // own work is worse than one that repeats itself. On stderr, so `--json`
+    // pipelines are untouched.
+    if let Some(existing) = ctx.store.duplicate_of(&title, branch.as_deref()) {
+        render::warn(&format!(
+            "you already have #{} — \"{}\" ({})",
+            existing.id, existing.title, existing.state
+        ));
+    }
+
     let id = ctx.store.reserve_id();
     let mut t = Task::new(id, title, ctx.now);
     t.note = args.note;
@@ -367,7 +589,13 @@ fn cmd_add(ctx: &mut Ctx, args: cli::AddArgs) -> Result<()> {
     t.branch = branch;
     t.location = location;
     t.actor = ctx.actor.clone();
-    t.state = if args.start { State::Doing } else { State::Todo };
+    t.set_tags(&args.tag);
+    t.due = due;
+    t.state = if args.start {
+        State::Doing
+    } else {
+        State::Todo
+    };
     ctx.store.insert(t.clone());
 
     let entry = journal::Entry::new("add")
@@ -377,7 +605,13 @@ fn cmd_add(ctx: &mut Ctx, args: cli::AddArgs) -> Result<()> {
         .branch(t.branch.as_deref());
     ctx.commit(vec![entry])?;
 
-    hooks::fire(ctx.store.dir(), "post-add", &t, ctx.actor(), hooks::Output::Inherit);
+    hooks::fire(
+        ctx.store.dir(),
+        "post-add",
+        &t,
+        ctx.actor(),
+        hooks::Output::Inherit,
+    );
 
     if ctx.json {
         ctx.out_json(&serde_json::to_value(&t)?);
@@ -392,6 +626,7 @@ pub fn state_event(state: State) -> &'static str {
     match state {
         State::Done => "post-done",
         State::Doing => "post-start",
+        State::Parked => "post-park",
         State::Todo => "post-reopen",
     }
 }
@@ -424,7 +659,9 @@ pub fn apply_state(
         // Closing a parent closes its subtree. The inverse (reopen, start)
         // deliberately does not cascade: reopening a parent to add one more
         // subtask should not undo the twelve you already finished.
-        let targets = if state == State::Done {
+        // Parking a subtree parks the subtree: leaving a live child under a
+        // parked parent would put work on screen that nothing is doing.
+        let targets = if matches!(state, State::Done | State::Parked) {
             let mut all = vec![*id];
             all.extend(store.descendants(*id));
             all
@@ -494,7 +731,13 @@ fn cmd_set_state(ctx: &mut Ctx, ids: Vec<u32>, state: State) -> Result<()> {
     // processes.
     let event = state_event(state);
     for task in touched.iter().filter(|t| ids.contains(&t.id)) {
-        hooks::fire(ctx.store.dir(), event, task, ctx.actor(), hooks::Output::Inherit);
+        hooks::fire(
+            ctx.store.dir(),
+            event,
+            task,
+            ctx.actor(),
+            hooks::Output::Inherit,
+        );
     }
 
     if ctx.json {
@@ -539,7 +782,13 @@ fn cmd_rm(ctx: &mut Ctx, args: cli::RmArgs) -> Result<()> {
 
     ctx.commit(entries)?;
     for task in &removed {
-        hooks::fire(ctx.store.dir(), "post-rm", task, ctx.actor(), hooks::Output::Inherit);
+        hooks::fire(
+            ctx.store.dir(),
+            "post-rm",
+            task,
+            ctx.actor(),
+            hooks::Output::Inherit,
+        );
     }
 
     if ctx.json {
@@ -557,8 +806,12 @@ fn cmd_edit(ctx: &mut Ctx, args: cli::EditArgs) -> Result<()> {
         && args.note.is_none()
         && args.file.is_none()
         && args.state.is_none()
+        && args.tag.is_empty()
+        && args.untag.is_empty()
+        && args.due.is_none()
+        && !args.clear_due
     {
-        bail!("nothing to change (try --title, --note, --file or --state)");
+        bail!("nothing to change (try --title, --note, --file, --state, --tag, --untag or --due)");
     }
 
     let location = args
@@ -574,7 +827,20 @@ fn cmd_edit(ctx: &mut Ctx, args: cli::EditArgs) -> Result<()> {
     // whether an "edit" belongs in the journal at all: `comtai edit 3 --state done`
     // is a close, and recording it as an edit is what made the audit log lie
     // about how a task got closed.
-    let edits = args.title.is_some() || args.note.is_some() || location.is_some();
+    let due = args
+        .due
+        .as_deref()
+        .map(|d| task::parse_due(d, ctx.now))
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let edits = args.title.is_some()
+        || args.note.is_some()
+        || location.is_some()
+        || !args.tag.is_empty()
+        || !args.untag.is_empty()
+        || due.is_some()
+        || args.clear_due;
 
     let now = ctx.now;
     if edits {
@@ -592,6 +858,37 @@ fn cmd_edit(ctx: &mut Ctx, args: cli::EditArgs) -> Result<()> {
         }
         if let Some(loc) = location {
             task.location = Some(loc);
+        }
+        if !args.tag.is_empty() {
+            // --tag replaces the set: "make this p1" should not leave p0 behind.
+            task.set_tags(&args.tag);
+        }
+        if !args.untag.is_empty() {
+            let mut drop: Vec<String> = Vec::new();
+            for raw in &args.untag {
+                for part in raw.split(',') {
+                    let p = part.trim().trim_start_matches('#').to_string();
+                    if !p.is_empty() {
+                        drop.push(p);
+                    }
+                }
+            }
+            task.tags.retain(|t| {
+                !drop.iter().any(|d| {
+                    t.eq_ignore_ascii_case(d)
+                        || t.split_once(':').is_some_and(|(n, v)| {
+                            d.split_once(':').map_or_else(
+                                || n.eq_ignore_ascii_case(d),
+                                |(dn, dv)| n.eq_ignore_ascii_case(dn) && v.eq_ignore_ascii_case(dv),
+                            )
+                        })
+                })
+            });
+        }
+        if due.is_some() {
+            task.due = due;
+        } else if args.clear_due {
+            task.due = None;
         }
         task.updated = now;
     }
@@ -705,17 +1002,11 @@ fn cmd_scope(ctx: &mut Ctx, args: cli::ScopeArgs) -> Result<()> {
         // --here. Refuse rather than silently doing what --repo does: on a
         // detached HEAD there is no branch to mean, and quietly making a task
         // repo-wide is not what anyone typing --here asked for.
-        Some(
-            ctx.store
-                .scope
-                .branch()
-                .map(str::to_owned)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "--here needs a branch, and HEAD is detached (try --branch <NAME> or --repo)"
-                    )
-                })?,
-        )
+        Some(ctx.store.scope.branch().map(str::to_owned).ok_or_else(|| {
+            anyhow::anyhow!(
+                "--here needs a branch, and HEAD is detached (try --branch <NAME> or --repo)"
+            )
+        })?)
     };
 
     // Validate every id before moving anything, so a typo in the third one
@@ -785,7 +1076,19 @@ fn cmd_scan(ctx: &mut Ctx, args: cli::ScanArgs) -> Result<()> {
     let ignores = scan::load_ignores(&repo.root);
     // The exclusions are the scanner's business, because they decide what it
     // reads rather than what it reports (#3).
-    let hits: Vec<scan::Hit> = scan::scan(&repo, &ignores)?;
+    let mut filter = scan::Filter::from_spec(&ctx.config.scan, ignores);
+    // Command-line overrides beat the file, in both directions.
+    if args.all_files {
+        filter.all_files = true;
+    }
+    if !args.include.is_empty() {
+        filter.include = args.include.clone();
+        filter.all_files = false;
+    }
+    if !args.exclude.is_empty() {
+        filter.exclude.extend(args.exclude.iter().cloned());
+    }
+    let hits: Vec<scan::Hit> = scan::scan(&repo, &filter)?;
 
     let branch = ctx.store.scope.branch().map(str::to_owned);
     let mut added = Vec::new();
@@ -884,7 +1187,13 @@ fn cmd_scan(ctx: &mut Ctx, args: cli::ScanArgs) -> Result<()> {
 
     ctx.commit(entries)?;
     for task in &added {
-        hooks::fire(ctx.store.dir(), "post-add", task, Some("scan"), hooks::Output::Inherit);
+        hooks::fire(
+            ctx.store.dir(),
+            "post-add",
+            task,
+            Some("scan"),
+            hooks::Output::Inherit,
+        );
     }
 
     if ctx.json {
@@ -906,14 +1215,22 @@ fn report_scan(added: &[Task], closed: &[Task], moved: &[Task], dry: bool) {
         return;
     }
     for t in added {
-        let loc = t.location.as_ref().map(ToString::to_string).unwrap_or_default();
+        let loc = t
+            .location
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
         anstream::println!("  + #{}  {}  {}", t.id, t.title, loc);
     }
     for t in closed {
         anstream::println!("  ✓ #{}  {}  (marker gone)", t.id, t.title);
     }
     for t in moved {
-        let loc = t.location.as_ref().map(ToString::to_string).unwrap_or_default();
+        let loc = t
+            .location
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
         anstream::println!("  → #{}  {}  now at {}", t.id, t.title, loc);
     }
     if dry {
@@ -1034,7 +1351,13 @@ fn cmd_sync(ctx: &mut Ctx, args: cli::SyncArgs) -> Result<()> {
     ctx.commit(entries)?;
 
     for (_, task) in &closed {
-        hooks::fire(ctx.store.dir(), "post-done", task, ctx.actor(), hooks::Output::Inherit);
+        hooks::fire(
+            ctx.store.dir(),
+            "post-done",
+            task,
+            ctx.actor(),
+            hooks::Output::Inherit,
+        );
     }
 
     if ctx.json {
@@ -1175,7 +1498,7 @@ fn cmd_unshare(ctx: &mut Ctx) -> Result<()> {
         bail!("there is no repo here — the global task list is always local");
     };
 
-    let tracked = ctx.store.is_shared();
+    let tracked = ctx.store.is_tracked();
     repo.ensure_excluded();
 
     if ctx.json {
@@ -1202,29 +1525,62 @@ fn cmd_unshare(ctx: &mut Ctx) -> Result<()> {
     Ok(())
 }
 
-fn cmd_init(ctx: &Ctx) -> Result<()> {
-    let dir = ctx.store.dir();
+fn cmd_init(ctx: &mut Ctx, args: cli::InitArgs) -> Result<()> {
+    let dir = ctx.store.dir().to_path_buf();
     let hooks_dir = dir.join("hooks");
     std::fs::create_dir_all(&hooks_dir)
         .with_context(|| format!("creating {}", hooks_dir.display()))?;
 
     // Neither file is overwritten. `comtai init` is safe to re-run, and someone
-    // who has annotated the README should keep their notes.
+    // who has annotated the README or tuned their config should keep it.
     let sample = hooks_dir.join("post-add.sample");
     if !sample.exists() {
         std::fs::write(&sample, hooks::SAMPLE)
             .with_context(|| format!("writing {}", sample.display()))?;
     }
 
-    // The directory documents itself, so whoever opens it next does not have to
-    // already know what comtai is to work out what these files are.
     let readme = dir.join("README.md");
     if !readme.exists() {
         std::fs::write(&readme, store::README)
             .with_context(|| format!("writing {}", readme.display()))?;
     }
 
+    let config_path = dir.join(config::FILE);
+    if !config_path.exists() {
+        std::fs::write(&config_path, config::TEMPLATE)
+            .with_context(|| format!("writing {}", config_path.display()))?;
+    }
+
     ctx.store.save()?;
+
+    // Sharing is the default: a list nobody else can see cannot be the list your
+    // agent writes to or your other machine pulls. `--local` is the opt-out.
+    let repo = ctx.store.scope.repo().cloned();
+    let shared = if args.local {
+        if let Some(repo) = &repo {
+            repo.ensure_excluded();
+        }
+        false
+    } else {
+        match &repo {
+            Some(repo) => {
+                let _ = repo.unexclude();
+                ctx.store.write_local_gitignore()?;
+                true
+            }
+            // Outside a repo there is nothing to share with; the global list is
+            // local by definition.
+            None => false,
+        }
+    };
+
+    let mut hook = None;
+    if let Some(repo) = &repo
+        && !args.no_hook
+    {
+        let displaced = repo.install_hook()?;
+        hook = Some((repo.hook_path(), displaced, repo.hooks_path_override()));
+    }
 
     if ctx.json {
         ctx.out_json(&serde_json::json!({
@@ -1233,8 +1589,14 @@ fn cmd_init(ctx: &Ctx) -> Result<()> {
             "hooks": hooks_dir,
             "sample_hook": sample,
             "readme": readme,
+            "config": config_path,
             "branch": ctx.store.scope.branch(),
-            "shared": ctx.store.is_shared(),
+            "shared": shared,
+            "git_hook": hook.as_ref().map(|(p, d, o)| serde_json::json!({
+                "path": p,
+                "displaced_existing": d,
+                "hooks_path_override": o,
+            })),
         }));
         return Ok(());
     }
@@ -1244,7 +1606,211 @@ fn cmd_init(ctx: &Ctx) -> Result<()> {
         anstream::println!("  Tasks you add now are scoped to `{branch}`.");
     }
     anstream::println!("  Sample hook: {}", sample.display());
-    anstream::println!("  What's in .comtai/: {}", readme.display());
+    anstream::println!("  Config (optional, documented): {}", config_path.display());
+
+    if let Some((path, displaced, override_path)) = &hook {
+        anstream::println!("  git hook: {}", path.display());
+        if *displaced {
+            render::warn(
+                "an existing post-commit hook was moved aside to post-commit.pre-comtai \
+                 and is still run, first",
+            );
+        }
+        if let Some(p) = override_path {
+            render::warn(&format!(
+                "core.hooksPath is set to `{p}`, so git will not run the hook above"
+            ));
+        }
+    }
+
+    if shared {
+        anstream::println!();
+        anstream::println!("  The list is meant to travel with the repo. To commit it:");
+        anstream::println!();
+        anstream::println!("    git add .comtai && git commit -m \"track the comtai task list\"");
+        anstream::println!();
+        anstream::println!(
+            "  {}",
+            render::dimmed("`comtai init --local` keeps it out of git instead.")
+        );
+    } else if repo.is_some() {
+        anstream::println!();
+        anstream::println!("  The list is local to this clone; `comtai share` commits it instead.");
+    }
+    Ok(())
+}
+
+/// Report or change the post-commit hook.
+///
+/// Deliberately its own command rather than folded into `share`: wanting your
+/// tasks closed by commit messages and wanting your list in git are two separate
+/// decisions, and a repository can reasonably want one without the other.
+fn cmd_hook(ctx: &Ctx, args: cli::HookArgs) -> Result<()> {
+    let Some(repo) = ctx.store.scope.repo() else {
+        bail!("a git hook needs a git repository");
+    };
+
+    let action = args.action.unwrap_or(cli::HookAction::Status);
+    match action {
+        cli::HookAction::Status => {
+            let state = repo.hook_state();
+            let override_path = repo.hooks_path_override();
+            if ctx.json {
+                ctx.out_json(&serde_json::json!({
+                    "state": match state {
+                        git::HookState::Installed => "installed",
+                        git::HookState::Foreign => "foreign",
+                        git::HookState::Absent => "absent",
+                    },
+                    "path": repo.hook_path(),
+                    "backup": repo.hook_backup_path(),
+                    "backup_exists": repo.hook_backup_path().exists(),
+                    "hooks_path_override": override_path,
+                }));
+                return Ok(());
+            }
+            match state {
+                git::HookState::Installed => {
+                    anstream::println!("  Installed at {}", repo.hook_path().display())
+                }
+                git::HookState::Foreign => anstream::println!(
+                    "  There is a post-commit hook at {}, but it is not comtai's. \
+                     `comtai hook install` moves it aside and keeps running it.",
+                    repo.hook_path().display()
+                ),
+                git::HookState::Absent => {
+                    anstream::println!("  No post-commit hook. `comtai hook install` adds one:");
+                    anstream::println!(
+                        "  {}",
+                        render::dimmed("  comtai sync + comtai scan after every commit")
+                    );
+                }
+            }
+            if let Some(p) = override_path {
+                render::warn(&format!(
+                    "core.hooksPath is `{p}`, so git ignores everything above"
+                ));
+            }
+        }
+        cli::HookAction::Install => {
+            let displaced = repo.install_hook()?;
+            if ctx.json {
+                ctx.out_json(&serde_json::json!({
+                    "state": "installed",
+                    "path": repo.hook_path(),
+                    "displaced_existing": displaced,
+                }));
+                return Ok(());
+            }
+            anstream::println!("  Installed {}", repo.hook_path().display());
+            if displaced {
+                anstream::println!(
+                    "  {}",
+                    render::dimmed("the previous hook is at post-commit.pre-comtai and still runs")
+                );
+            }
+            if let Some(p) = repo.hooks_path_override() {
+                render::warn(&format!(
+                    "core.hooksPath is `{p}`, so git will not run the hook above"
+                ));
+            }
+        }
+        cli::HookAction::Uninstall => {
+            let removed = repo.uninstall_hook()?;
+            if ctx.json {
+                ctx.out_json(&serde_json::json!({ "removed": removed }));
+                return Ok(());
+            }
+            if removed {
+                anstream::println!("  Removed; commits no longer touch the task list.");
+            } else {
+                anstream::println!("  There was no comtai hook to remove.");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What `--sort` can be given, printed so nobody has to read the source.
+fn cmd_sorts(ctx: &Ctx) -> Result<()> {
+    let cfg = &ctx.config;
+    if ctx.json {
+        let mut tags = serde_json::Map::new();
+        for (name, spec) in &cfg.tags {
+            tags.insert(
+                name.clone(),
+                serde_json::json!({
+                    "kind": match spec.kind {
+                        config::Kind::Text => "text",
+                        config::Kind::Number => "number",
+                        config::Kind::Ordered => "ordered",
+                        config::Kind::Date => "date",
+                    },
+                    "values": spec.values,
+                }),
+            );
+        }
+        let mut sorts = serde_json::Map::new();
+        for (name, spec) in &cfg.sort {
+            sorts.insert(
+                name.clone(),
+                serde_json::json!({ "keys": spec.keys, "reverse": spec.reverse }),
+            );
+        }
+        ctx.out_json(&serde_json::json!({
+            "keys": sort::BUILTIN_KEYS,
+            "sorts": sorts,
+            "tags": tags,
+            "default_sort": cfg.default_sort,
+        }));
+        return Ok(());
+    }
+
+    anstream::println!("  Keys (usable alone or in a comma-separated list):");
+    for chunk in sort::BUILTIN_KEYS.chunks(5) {
+        anstream::println!("    {}", chunk.join("  "));
+    }
+    anstream::println!("    tag:<name>   any tag, compared by its declared kind");
+
+    if cfg.sort.is_empty() {
+        anstream::println!();
+        anstream::println!(
+            "  {}",
+            render::dimmed("no named sorts — add [sort.ship] to .comtai/config.toml")
+        );
+    } else {
+        anstream::println!();
+        anstream::println!("  Named sorts:");
+        for (name, spec) in &cfg.sort {
+            let dir = if spec.reverse { " (reversed)" } else { "" };
+            anstream::println!("    {name:<12} {}{dir}", spec.keys.join(", "));
+        }
+    }
+
+    if cfg.tags.is_empty() {
+        anstream::println!();
+        anstream::println!(
+            "  {}",
+            render::dimmed("no tags declared — undeclared tags compare as text")
+        );
+    } else {
+        anstream::println!();
+        anstream::println!("  Tags:");
+        for (name, spec) in &cfg.tags {
+            let detail = match spec.kind {
+                config::Kind::Ordered => format!("ordered: {}", spec.values.join(" < ")),
+                config::Kind::Number => "number".to_string(),
+                config::Kind::Date => "date".to_string(),
+                config::Kind::Text => "text".to_string(),
+            };
+            anstream::println!("    {name:<12} {detail}");
+        }
+    }
+
+    if let Some(d) = &cfg.default_sort {
+        anstream::println!();
+        anstream::println!("  default-sort = {d}");
+    }
     Ok(())
 }
 

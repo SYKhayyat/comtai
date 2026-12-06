@@ -161,6 +161,21 @@ comtai scope <id> --here # after checking out the branch you meant
 HEAD`, because the latter returns the literal string `HEAD` when detached — and
 git allows a branch genuinely named `HEAD`.
 
+### `git switch` refuses because `.comtai/tasks.json` is modified
+
+That is git, not comtai, and it is correct. Since 0.2 the list is a **tracked
+file**, so it is committed with the work it describes; a modified tracked file
+blocks a checkout that would overwrite it. Two ways out:
+
+```sh
+git commit -am "wip"   # the list goes in with your work (or `git add .comtai`)
+git stash              # park the list change with everything else
+```
+
+If you would rather the list never be in the way, `comtai unshare` moves it back
+to `.git/info/exclude`, where it is local to this clone and invisible to git.
+`comtai init --local` makes that the default from the start.
+
 ### A freshly `git init`ed repo with no commits
 
 Works. An unborn HEAD is handled specifically: the repository lookup and the

@@ -80,7 +80,11 @@ fn a_marker_that_moves_between_files_keeps_one_task() {
     comtai_ok(&dir, &["scan"]);
 
     let tasks = all_tasks(&dir);
-    assert_eq!(tasks.len(), 1, "the task follows the comment, it does not fork");
+    assert_eq!(
+        tasks.len(),
+        1,
+        "the task follows the comment, it does not fork"
+    );
     let t = task_titled(&tasks, "a specific thing");
     assert_eq!(t["state"], "todo");
     assert_eq!(t["location"]["file"], "new.rs");
@@ -98,12 +102,19 @@ fn switching_branches_does_not_churn_scanned_tasks() {
     git_ok(&dir, &["add", "-A"]);
     git_ok(&dir, &["commit", "-qm", "shared marker"]);
     comtai_ok(&dir, &["scan"]);
+    // The list is tracked, so it is committed with the work it describes. That
+    // is the documented workflow: a dirty tracked file blocks `git switch`, and
+    // that refusal is git's, not ours.
+    git_ok(&dir, &["add", "-A"]);
+    git_ok(&dir, &["commit", "-qm", "scanned list"]);
 
     git_ok(&dir, &["switch", "-qc", "feat/y"]);
     write(&dir, "only-here.rs", "// TODO(comtai): branch work\n");
     git_ok(&dir, &["add", "-A"]);
     git_ok(&dir, &["commit", "-qm", "branch marker"]);
     comtai_ok(&dir, &["scan"]);
+    git_ok(&dir, &["add", "-A"]);
+    git_ok(&dir, &["commit", "-qm", "branch list"]);
 
     for _ in 0..3 {
         git_ok(&dir, &["switch", "-q", "main"]);
@@ -133,7 +144,11 @@ fn a_marker_in_an_ignored_file_is_not_harvested() {
         "vendor/lib.js",
         "// TODO(comtai): a vendored marker nobody wants harvested\n",
     );
-    write(&dir, "src/real.rs", "// TODO(comtai): a marker worth having\n");
+    write(
+        &dir,
+        "src/real.rs",
+        "// TODO(comtai): a marker worth having\n",
+    );
     git_ok(&dir, &["add", "-A"]);
     git_ok(&dir, &["commit", "-qm", "markers"]);
 

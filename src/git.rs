@@ -59,7 +59,9 @@ fn git_answer(cwd: &Path, args: &[&str]) -> Result<Option<String>> {
     if !out.status.success() {
         return Ok(None);
     }
-    Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+    Ok(Some(
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+    ))
 }
 
 /// Turns a path as git spells it into one the platform spells the same way.
@@ -164,7 +166,9 @@ impl Repo {
         if !next.is_empty() && !next.ends_with('\n') {
             next.push('\n');
         }
-        next.push_str("\n# comtai task list (local only; delete this line to commit it)\n.comtai/\n");
+        next.push_str(
+            "\n# comtai task list (local only; delete this line to commit it)\n.comtai/\n",
+        );
         let _ = std::fs::write(&exclude, next);
     }
 
@@ -230,7 +234,9 @@ impl Repo {
     /// appearing to work and silently doing nothing.
     pub fn ignore_source(&self, rel: &str) -> Option<String> {
         // `check-ignore -v` prints `<source>:<line>:<pattern>\t<path>`.
-        let out = git(&self.root, &["check-ignore", "-v", "--", rel]).ok().flatten()?;
+        let out = git(&self.root, &["check-ignore", "-v", "--", rel])
+            .ok()
+            .flatten()?;
         let first = out.lines().next()?;
         let source = first.split(':').next()?.trim();
         (!source.is_empty()).then(|| source.to_string())
@@ -370,5 +376,210 @@ mod tests {
             message: String::new(),
         };
         assert_eq!(c.short(), "abc");
+    }
+}
+
+/// Every directory under `root` that holds a comtai list, up to `max_depth`.
+///
+/// Used by `comtai ls --everywhere`. Directory walking is depth-limited and skips
+/// the usual build and dependency trees: this exists to find your projects, and
+/// spending a second in `node_modules` to find none of them is the wrong trade.
+pub fn find_task_dirs(root: &Path, max_depth: usize) -> Vec<PathBuf> {
+    const SKIP: &[&str] = &[
+        ".git",
+        "node_modules",
+        "target",
+        "vendor",
+        "dist",
+        "build",
+        ".venv",
+        "venv",
+        "Library",
+        ".cache",
+    ];
+
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if dir.join(".comtai").join("tasks.json").is_file() {
+            out.push(dir.clone());
+            // A repository's nested clones are separate lists; keep walking,
+            // because monorepos legitimately hold more than one.
+        }
+        if depth >= max_depth {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if SKIP.contains(&name.as_str()) || name.starts_with('.') {
+                continue;
+            }
+            stack.push((path, depth + 1));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Marker line identifying the hook as ours.
+///
+/// The check is on content, not on the file having been written by us: a hook
+/// that was copied between machines, or edited to add a step, is still ours to
+/// manage.
+pub const HOOK_MARKER: &str = "# comtai: keep the task list current after every commit";
+
+/// Where a pre-existing `post-commit` is parked when we take its place.
+pub const HOOK_BACKUP: &str = "post-commit.pre-comtai";
+
+/// The hook itself.
+///
+/// Three properties, all of them non-negotiable:
+///
+/// * **It never blocks the commit.** Every command is guarded and the script
+///   exits 0 unconditionally. A task list that can make `git commit` fail is a
+///   task list people uninstall.
+/// * **It never prints.** Committing should not be interrupted by our output;
+///   anything worth saying is visible on the next `comtai`.
+/// * **It chains.** If a `post-commit` was already there, it is moved aside and
+///   called, so installing comtai cannot silently disable somebody's deploy hook.
+const HOOK_SCRIPT: &str = r#"#!/bin/sh
+# comtai: keep the task list current after every commit
+#
+# Closes tasks named in the commit message (`closes comtai#12`) and files any
+# TODO(comtai) markers. Silent, never blocks the commit, and does nothing at all
+# if comtai is not installed. Remove with `comtai hook uninstall`.
+
+here=$(dirname "$0")
+previous="$here/post-commit.pre-comtai"
+
+[ -x "$previous" ] && "$previous" "$@"
+
+command -v comtai >/dev/null 2>&1 || exit 0
+comtai sync >/dev/null 2>&1
+comtai scan >/dev/null 2>&1
+exit 0
+"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookState {
+    /// Ours is in place.
+    Installed,
+    /// Somebody else's hook is there, and we have not touched it.
+    Foreign,
+    /// Nothing there.
+    Absent,
+}
+
+impl Repo {
+    pub fn hooks_dir(&self) -> PathBuf {
+        self.git_common_dir.join("hooks")
+    }
+
+    pub fn hook_path(&self) -> PathBuf {
+        self.hooks_dir().join("post-commit")
+    }
+
+    pub fn hook_backup_path(&self) -> PathBuf {
+        self.hooks_dir().join(HOOK_BACKUP)
+    }
+
+    /// Whether `core.hooksPath` sends git somewhere else. If it does, a hook
+    /// written into `.git/hooks` is never run, and saying so is the only useful
+    /// thing we can do about it.
+    pub fn hooks_path_override(&self) -> Option<String> {
+        git(&self.root, &["config", "--get", "core.hooksPath"])
+            .ok()
+            .flatten()
+    }
+
+    pub fn hook_state(&self) -> HookState {
+        match std::fs::read_to_string(self.hook_path()) {
+            Ok(body) if body.contains(HOOK_MARKER) => HookState::Installed,
+            Ok(_) => HookState::Foreign,
+            Err(_) => HookState::Absent,
+        }
+    }
+
+    /// Installs the post-commit hook, parking any hook it replaces.
+    ///
+    /// Returns whether an existing hook had to be moved aside, so the caller can
+    /// say so out loud — a hook silently disappearing is precisely the kind of
+    /// thing that is discovered during an incident.
+    pub fn install_hook(&self) -> Result<bool> {
+        let path = self.hook_path();
+        std::fs::create_dir_all(self.hooks_dir())?;
+
+        let mut displaced = false;
+        if self.hook_state() == HookState::Foreign {
+            let backup = self.hook_backup_path();
+            std::fs::rename(&path, &backup)
+                .with_context(|| format!("moving {} aside", path.display()))?;
+            displaced = true;
+        }
+
+        std::fs::write(&path, HOOK_SCRIPT)
+            .with_context(|| format!("writing {}", path.display()))?;
+        make_executable(&path)?;
+        Ok(displaced)
+    }
+
+    /// Removes our hook and puts back whatever it displaced.
+    pub fn uninstall_hook(&self) -> Result<bool> {
+        let path = self.hook_path();
+        if self.hook_state() != HookState::Installed {
+            return Ok(false);
+        }
+        std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+
+        let backup = self.hook_backup_path();
+        if backup.exists() {
+            std::fs::rename(&backup, &path)
+                .with_context(|| format!("restoring {}", path.display()))?;
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(unix)]
+fn make_executable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(path)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod dir_walk {
+    use super::*;
+
+    #[test]
+    fn find_task_dirs_walks_to_a_list_and_ignores_build_trees() {
+        let root = std::env::temp_dir().join("comtai-find-dirs");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("project/.comtai")).unwrap();
+        std::fs::write(root.join("project/.comtai/tasks.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.join("node_modules/dep/.comtai")).unwrap();
+        std::fs::write(root.join("node_modules/dep/.comtai/tasks.json"), "{}").unwrap();
+
+        let found = find_task_dirs(&root, 3);
+        assert_eq!(
+            found,
+            vec![root.join("project")],
+            "one list, and not the one buried in node_modules"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
