@@ -61,9 +61,16 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      # NOT dtolnay/rust-toolchain: this repository pins a toolchain in
+      # rust-toolchain.toml, and rustup honours that file over whatever the
+      # action installs — so the action added std for the *action's* toolchain
+      # while cargo built with the pinned one, and every cross target failed with
+      # "can't find crate for `core`". `rustup show` installs the pin from the
+      # file, which keeps one source of truth.
+      - name: Toolchain from rust-toolchain.toml, plus this target's std
+        run: |
+          rustup show
+          rustup target add "${{ matrix.target }}"
 
       - uses: Swatinem/rust-cache@v2
         with:
