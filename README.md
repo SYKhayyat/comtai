@@ -69,14 +69,16 @@ structurally can't, because they're global and repo-blind:
 
 ## Install
 
+Download a prebuilt binary — Linux (x86_64 and arm64, statically linked), macOS
+(both architectures) and Windows, with a `SHA256SUMS` file beside them:
+
+<https://github.com/SYKhayyat/comtai/releases/latest>
+
+Or, with a Rust toolchain, from crates.io:
+
 ```sh
 cargo install comtai
 ```
-
-Or download a prebuilt binary — Linux (x86_64 and arm64, statically linked),
-macOS (both architectures) and Windows, with a `SHA256SUMS` file beside them:
-
-<https://github.com/SYKhayyat/comtai/releases/latest>
 
 Or straight from the repository, which picks up unreleased work:
 
