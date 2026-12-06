@@ -1,0 +1,154 @@
+name: Release
+
+# Binaries for a tag, because `cargo install comtai` asks every user to have a
+# Rust toolchain before they can look at a task list. The crate is published
+# separately and by hand — see the note at the bottom of this file.
+#
+# A tag push builds every target, then one job assembles the release from the
+# finished artifacts. One job per target uploading to the same release races:
+# the second one to arrive creates a draft, or fails because the release exists.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      # A platform failing is information about that platform; cancelling the
+      # others throws away the comparison.
+      fail-fast: false
+      matrix:
+        include:
+          # musl: a static binary, so it runs on any glibc vintage — which is the
+          # difference between "download and run" and "which libc do you have".
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            musl: true
+          # Native ARM runner rather than a cross toolchain: no linker flags to
+          # get subtly wrong, at the cost of needing an ARM runner.
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+            musl: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          # Intel macOS on an ARM runner: builds fine, cannot be smoke-tested
+          # here without Rosetta, so this one ships unrun. It is the only target
+          # in the matrix with that caveat.
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: musl toolchain
+        if: matrix.musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      # A release that ships a binary which does not start is worse than no
+      # release. Skipped only where the host cannot execute the target.
+      - name: The binary starts
+        if: matrix.musl || matrix.os == 'windows-latest' || matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          exe="target/${{ matrix.target }}/release/comtai"
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then exe="$exe.exe"; fi
+          "$exe" --version
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="comtai-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          exe="target/${{ matrix.target }}/release/comtai"
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then exe="$exe.exe"; fi
+          mkdir -p dist
+          cp "$exe" "dist/$(basename "$exe")"
+          cp README.md LICENSE CHANGELOG.md dist/
+          cd dist
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a "../${name}.zip" . >/dev/null
+          else
+            tar czf "../${name}.tar.gz" .
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            comtai-*.tar.gz
+            comtai-*.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      # Checksums are not ceremony here: a shell script that curls a tarball and
+      # runs it has nothing else to verify against.
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum comtai-* > SHA256SUMS
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* \
+              --title "comtai $tag" \
+              --generate-notes
+          fi
+
+# Publishing the crate itself stays manual, on purpose:
+#
+#   cargo publish          # needs `cargo login` once, with a token only you have
+#
+# Automating it would mean putting a crates.io token in this repository's
+# secrets, and a crates.io publish cannot be undone — the version number is
+# spent whether or not the contents were right. A human typing it is the point.

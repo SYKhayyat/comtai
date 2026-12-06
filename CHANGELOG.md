@@ -42,6 +42,10 @@ thing standing between a 40-task list and a decision.
 - **`comtai ls --everywhere`** reads every repository under `roots` in
   `config.toml` and prints them grouped: what is open, across all your projects,
   without `cd`-ing into each.
+- **Prebuilt binaries.** A tag now builds Linux (x86_64 and arm64, static musl),
+  macOS (both architectures) and Windows, with `SHA256SUMS`, from
+  `.github/workflows/release.yml`. `cargo install comtai` still works; it is no
+  longer the only way in.
 - **`comtai init` writes `.comtai/config.toml`**, fully commented, with the tag
   kinds and a named sort spelled out as something to copy.
 
