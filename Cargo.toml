@@ -5,8 +5,14 @@ edition = "2024"
 description = "Branch-scoped task list that lives in your repo, and that your coding agent can write to"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/SYKhayyat/comtai"
 keywords = ["todo", "task", "cli", "git", "mcp"]
 categories = ["command-line-utilities", "development-tools"]
+# What this is actually built and tested with. The real floor is probably 1.88
+# (edition 2024 plus let-chains), but nothing has been verified below 1.95 and a
+# minimum nobody tested is worse than a conservative one: cargo turns it into a
+# clear message instead of a parse error halfway through a build.
+rust-version = "1.95"
 
 [dependencies]
 anyhow = "1"

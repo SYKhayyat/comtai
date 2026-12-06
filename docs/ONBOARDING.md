@@ -268,13 +268,15 @@ remember.
 
 ### Local or shared?
 
-Default is **local only**, and for a solo user that is almost always right:
-branch switching never touches your tasks, merges never conflict on them, and
-your todo list never appears in a PR diff.
+Default is **shared**: `tasks.json` is tracked, so the list travels with the
+repo and is the same list your agent and your other machine see. Choose local
+instead when the list is a private scratchpad, or when you would rather not
+commit it alongside your work:
 
 ```sh
-comtai share   # lift the exclusion; it prints the `git add` for you to run
-comtai unshare # back to local-only
+comtai init --local   # at creation time
+comtai unshare        # later: back to local-only, via .git/info/exclude
+comtai share          # and back to shared
 ```
 
 `comtai share` writes a `.comtai/.gitignore` so `tasks.json` and your hooks travel

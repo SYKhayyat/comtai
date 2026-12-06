@@ -493,14 +493,17 @@ lock because the atomic rename makes a torn read impossible.
 
 ### My tasks did not travel to another clone
 
-By default the list is **local only**. `comtai` adds `.comtai/` to
-`.git/info/exclude`, which is per-clone and untracked — so branch switching
-never touches your tasks, merges never conflict on them, and your todo list
-never lands in a PR diff. The cost is exactly this: it does not travel.
+Since 0.2 the list is **shared by default**, so this normally means it was
+deliberately excluded — by `comtai init --local`, by `comtai unshare`, or by a
+`.comtai/` entry in a committed `.gitignore`.
 
 ```sh
+comtai path --json      # "shared": false is the answer
 comtai share            # lift the exclusion, then run the git add it prints
 ```
+
+A list excluded by the project's own `.gitignore` cannot be un-excluded from
+here; `comtai share` names that file rather than appearing to work.
 
 ### `comtai share` did not commit anything
 

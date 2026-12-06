@@ -70,6 +70,12 @@ structurally can't, because they're global and repo-blind:
 ## Install
 
 ```sh
+cargo install comtai
+```
+
+Or straight from the repository, which picks up unreleased work:
+
+```sh
 cargo install --git https://github.com/SYKhayyat/comtai
 ```
 
